@@ -1,0 +1,670 @@
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { accessSync, constants } from 'node:fs'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import type {
+  LanguageModelV2CallOptions,
+  LanguageModelV2CallWarning,
+  LanguageModelV2Content,
+  LanguageModelV2FinishReason,
+  LanguageModelV2StreamPart,
+  LanguageModelV2Usage,
+} from '@ai-sdk/provider'
+import { CallError, troubleOf, type Trouble } from './provider.ts'
+import type { Failed, Resolved } from './resolve.ts'
+
+/**
+ * The `claude` (Claude Code) and `codex` (Codex CLI) commands as backends
+ * (navi MOD-60): a call runs the command once, on the user's own login, so
+ * a subscription answers where there is no key and no local model.
+ *
+ * navi is the agent: the command must never run a tool of its own. Its tools
+ * are switched off, its sandbox is read-only, it runs in an empty directory,
+ * and navi's tools are described in the system prompt and called back as
+ * `<tool_call>` blocks, which become the SDK's tool calls (MOD-62).
+ */
+export interface Cli {
+  id: 'claude' | 'codex'
+  /** The product, for "sonnet on Claude Code". */
+  name: string
+  /** What setup lists it as (SET-36). */
+  brand: string
+  /** Whose login pays: said where the backend answering is announced. */
+  login: string
+  /** Logs in, interactively, in a terminal (SET-38). */
+  loginCommand: string[]
+  /** Exits 0 when logged in; costs no quota. */
+  statusCommand: string[]
+  /** Variables that would bill an API key instead of the login. */
+  unset: string[]
+  contextWindow: number
+}
+
+export const CLIS: Cli[] = [
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    brand: 'Claude',
+    login: 'your Claude Code login',
+    loginCommand: ['claude', 'auth', 'login'],
+    statusCommand: ['claude', 'auth', 'status'],
+    // CLAUDECODE: a claude run from inside Claude Code would take itself for a nested session.
+    unset: ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'],
+    contextWindow: 200_000,
+  },
+  {
+    id: 'codex',
+    name: 'Codex',
+    brand: 'Codex',
+    login: 'your ChatGPT login',
+    loginCommand: ['codex', 'login'],
+    statusCommand: ['codex', 'login', 'status'],
+    unset: ['OPENAI_API_KEY', 'CODEX_API_KEY'],
+    contextWindow: 200_000,
+  },
+]
+
+export function cliById(id: string): Cli | undefined {
+  return CLIS.find((c) => c.id === id)
+}
+
+/** The command's path on PATH, or null. */
+export function which(command: string, env: Record<string, string | undefined> = process.env): string | null {
+  for (const dir of (env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue
+    const path = join(dir, command)
+    try {
+      accessSync(path, constants.X_OK)
+      return path
+    } catch {}
+  }
+  return null
+}
+
+function envFor(cli: Cli, env: Record<string, string | undefined>): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(env)) if (v !== undefined && !cli.unset.includes(k)) out[k] = v
+  return out
+}
+
+const loginHint = (cli: Cli) => `run \`${cli.loginCommand.join(' ')}\``
+
+/** Whether the command is installed, and logged in (SET-36, SET-38). */
+export async function cliStatus(
+  id: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ installed: boolean; loggedIn: boolean }> {
+  const cli = cliById(id)
+  const path = cli && which(cli.id, env)
+  if (!cli || !path) return { installed: false, loggedIn: false }
+  const loggedIn = await new Promise<boolean>((resolve) => {
+    const child = spawn(path, cli.statusCommand.slice(1), { env: envFor(cli, env), stdio: 'ignore', timeout: 10_000 })
+    child.on('error', () => resolve(false))
+    child.on('exit', (code) => resolve(code === 0))
+  })
+  return { installed: true, loggedIn }
+}
+
+/** A `claude` or `codex` link, or why not (MOD-21): never reached but by its own id (MOD-61). */
+export async function cliAttempt(id: string, modelId?: string): Promise<Resolved | Failed> {
+  const cli = cliById(id)!
+  const { installed, loggedIn } = await cliStatus(id)
+  if (!installed) return { failed: `${cli.name} is not installed (no \`${cli.id}\` on PATH)` }
+  if (!loggedIn) return { failed: `${cli.name} is not logged in; ${loginHint(cli)}` }
+  const model = modelId && modelId !== 'default' ? modelId : 'default'
+  return {
+    rung: 'cli',
+    backend: cli.id,
+    baseURL: '',
+    modelId: model,
+    local: false,
+    contextWindow: cli.contextWindow,
+    reason: `through ${cli.login}`,
+    rejected: [],
+    server: { backend: cli.id, baseURL: '', cli: cli.id },
+  }
+}
+
+// ---- The prompt ----
+
+type Prompt = LanguageModelV2CallOptions['prompt']
+
+export interface Image {
+  mediaType: string
+  /** Base64. */
+  data: string
+}
+
+/** What one run is given: a system prompt, and one user message of text and pictures. */
+export interface Asked {
+  system: string
+  parts: ({ type: 'text'; text: string } | ({ type: 'image' } & Image))[]
+  warnings: LanguageModelV2CallWarning[]
+}
+
+function base64(data: URL | Uint8Array | string): string | null {
+  if (data instanceof URL) return null
+  if (typeof data === 'string') {
+    const m = /^data:[^;]*;base64,(.*)$/.exec(data)
+    return m ? m[1] : /^https?:/.test(data) ? null : data
+  }
+  return Buffer.from(data).toString('base64')
+}
+
+function outputText(output: any): string {
+  if (output == null) return ''
+  if (output.type === 'text' || output.type === 'error-text') return String(output.value)
+  if (output.type === 'content') return output.value.map((v: any) => (v.type === 'text' ? v.text : `[${v.mediaType} attached]`)).join('\n')
+  return JSON.stringify(output.value ?? output)
+}
+
+/** navi's tools, and how to call them (MOD-62). */
+export function toolPrompt(o: Pick<LanguageModelV2CallOptions, 'tools' | 'toolChoice'>): string {
+  const tools = (o.tools ?? []).filter((t) => t.type === 'function')
+  if (!tools.length || o.toolChoice?.type === 'none') return ''
+  const must =
+    o.toolChoice?.type === 'required'
+      ? '\nThis reply must call at least one tool.'
+      : o.toolChoice?.type === 'tool'
+        ? `\nThis reply must call ${o.toolChoice.toolName}.`
+        : ''
+  const list = tools.map((t) => JSON.stringify({ name: t.name, ...(t.description && { description: t.description }), parameters: t.inputSchema }))
+  return [
+    '# Tools',
+    '',
+    'You cannot run anything yourself: you have no tools of your own. The tools below are the only ones, and navi runs them for you.',
+    'To call one, end your reply with a block like this, one block per call, and write nothing after the last:',
+    '<tool_call>',
+    '{"name": "<tool name>", "arguments": {<the arguments, as JSON>}}',
+    '</tool_call>',
+    'navi runs them and sends each result back as <tool_result>. When no tool is needed, answer in plain text, without these tags.' + must,
+    '',
+    'The tools, with their arguments as JSON Schema:',
+    ...list,
+  ].join('\n')
+}
+
+/**
+ * The whole conversation as one system prompt and one message (MOD-62): a
+ * command takes a single prompt, so earlier turns are written out in tags,
+ * tool calls and results included. Thinking is not sent back (MOD-52).
+ */
+export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' | 'toolChoice' | 'responseFormat'>): Asked {
+  const warnings: LanguageModelV2CallWarning[] = []
+  const system = o.prompt.filter((m) => m.role === 'system').map((m) => m.content as string)
+  const tools = toolPrompt(o)
+  if (tools) system.push(tools)
+  if (o.responseFormat?.type === 'json')
+    system.push(`Answer with JSON only, no prose and no code fence${o.responseFormat.schema ? `, matching this JSON Schema: ${JSON.stringify(o.responseFormat.schema)}` : ''}.`)
+  const rest = o.prompt.filter((m) => m.role !== 'system')
+  const parts: Asked['parts'] = []
+  const text = (t: string) => {
+    const last = parts.at(-1)
+    if (last?.type === 'text') last.text += t
+    else parts.push({ type: 'text', text: t })
+  }
+  const image = (data: URL | Uint8Array | string, mediaType: string) => {
+    const b = base64(data)
+    if (b && mediaType.startsWith('image/')) parts.push({ type: 'image', mediaType, data: b })
+    else warnings.push({ type: 'other', message: `dropped a ${mediaType} file` })
+  }
+  const userContent = (m: Extract<Prompt[number], { role: 'user' }>) => {
+    for (const p of m.content) {
+      if (p.type === 'text') text(p.text)
+      else if (p.type === 'file') image(p.data, p.mediaType)
+    }
+  }
+  // A first question alone needs no transcript around it.
+  if (rest.length === 1 && rest[0].role === 'user') {
+    userContent(rest[0])
+    return { system: system.join('\n\n'), parts, warnings }
+  }
+  text('The conversation so far, oldest first. Your own earlier replies are in <assistant>. Write the assistant\'s next reply.\n')
+  for (const m of rest) {
+    if (m.role === 'user') {
+      text('\n<user>\n')
+      userContent(m)
+      text('\n</user>\n')
+    } else if (m.role === 'assistant') {
+      text('\n<assistant>\n')
+      for (const p of m.content) {
+        if (p.type === 'text') text(p.text)
+        else if (p.type === 'tool-call') {
+          const args = typeof p.input === 'string' ? p.input : JSON.stringify(p.input ?? {})
+          text(`\n<tool_call>\n{"id": ${JSON.stringify(p.toolCallId)}, "name": ${JSON.stringify(p.toolName)}, "arguments": ${args}}\n</tool_call>`)
+        }
+      }
+      text('\n</assistant>\n')
+    } else if (m.role === 'tool') {
+      for (const p of m.content) {
+        text(`\n<tool_result id=${JSON.stringify(p.toolCallId)} name=${JSON.stringify(p.toolName)}>\n${outputText(p.output)}\n`)
+        const out = p.output as any
+        if (out?.type === 'content') for (const v of out.value) if (v.type === 'media') image(v.data, v.mediaType)
+        text('</tool_result>\n')
+      }
+    }
+  }
+  return { system: system.join('\n\n'), parts, warnings }
+}
+
+// ---- Tool calls in the answer ----
+
+const OPEN = '<tool_call>'
+const BLOCK = /<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)/g
+
+export interface Call {
+  toolCallId: string
+  toolName: string
+  input: string
+}
+
+function callFrom(raw: string): Call | null {
+  const body = raw.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
+  let j: any
+  try {
+    j = JSON.parse(body)
+  } catch {
+    return null
+  }
+  const name = j?.name ?? j?.tool
+  if (typeof name !== 'string' || !name) return null
+  const args = j.arguments ?? j.parameters ?? j.input ?? {}
+  return {
+    toolCallId: `call_${randomUUID().slice(0, 8)}`,
+    toolName: name,
+    // Raw JSON text: the SDK checks it against the tool's schema.
+    input: typeof args === 'string' ? args : JSON.stringify(args),
+  }
+}
+
+/** An answer's text and the tool calls written into it; a block that is not a call stays text. */
+export function parseCalls(answer: string): { text: string; calls: Call[] } {
+  const calls: Call[] = []
+  const text = answer.replace(BLOCK, (whole, body: string) => {
+    const call = callFrom(body)
+    if (!call) return whole
+    calls.push(call)
+    return ''
+  })
+  return { text: calls.length ? text.trimEnd() : text, calls }
+}
+
+/**
+ * Streams text on, holding only trailing whitespace and what could still be
+ * the start of a `<tool_call>`; from one on, the rest is held for parseCalls
+ * at the end.
+ */
+export class Holder {
+  private all = ''
+  private sent = 0
+  private held = false
+
+  push(delta: string): string {
+    this.all += delta
+    if (this.held) return ''
+    const at = this.all.indexOf(OPEN, this.sent)
+    if (at >= 0) this.held = true
+    let to = at
+    if (at < 0) {
+      let keep = 0
+      for (let n = Math.min(OPEN.length - 1, this.all.length); n > 0; n--)
+        if (OPEN.startsWith(this.all.slice(-n))) {
+          keep = n
+          break
+        }
+      to = this.all.length - keep
+    }
+    // Whitespace too: before a call it is dropped, not sent.
+    while (to > this.sent && /\s/.test(this.all[to - 1])) to--
+    return this.flush(to)
+  }
+
+  /** What is left to say, and the calls. */
+  end(): { text: string; calls: Call[] } {
+    return parseCalls(this.all.slice(this.sent))
+  }
+
+  private flush(to: number): string {
+    const out = this.all.slice(this.sent, to)
+    this.sent = Math.max(this.sent, to)
+    return out
+  }
+}
+
+// ---- Running a command ----
+
+/** `think: false` asks for the least effort the command has a flag for (MOD-63). */
+export function cliArgs(cli: Cli, o: { model?: string; system: string; think?: boolean; dir: string; images?: string[]; instructions?: string }): string[] {
+  const model = o.model && o.model !== 'default' ? o.model : undefined
+  if (cli.id === 'claude')
+    return [
+      '-p',
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      // No built-in tools, no MCP servers, no skills, nothing it could ask to run.
+      '--tools', '',
+      '--strict-mcp-config',
+      '--safe-mode',
+      '--disable-slash-commands',
+      '--permission-mode', 'dontAsk',
+      '--no-session-persistence',
+      '--system-prompt', o.system,
+      ...(model ? ['--model', model] : []),
+      ...(o.think === false ? ['--effort', 'low'] : []),
+    ]
+  return [
+    'exec',
+    '--json',
+    '--sandbox', 'read-only',
+    '--ephemeral',
+    '--skip-git-repo-check',
+    '--ignore-user-config',
+    '--ignore-rules',
+    '-C', o.dir,
+    '-c', 'approval_policy=never',
+    '-c', 'web_search=disabled',
+    '-c', `model_instructions_file=${o.instructions}`,
+    '-c', 'project_doc_max_bytes=0',
+    ...['environment_context', 'permissions_instructions', 'apps_instructions', 'collaboration_mode_instructions', 'skills_usage_instructions', 'plugin_usage_instructions', 'apps_usage_instructions'].flatMap((k) => ['-c', `include_${k}=false`]),
+    ...CODEX_OFF.flatMap((f) => ['--disable', f]),
+    ...(model ? ['--model', model] : []),
+    ...(o.think === false ? ['-c', 'model_reasoning_effort=low'] : []),
+    ...(o.images ?? []).flatMap((p) => ['-i', p]),
+    '-',
+  ]
+}
+
+/** Codex's own tools, as feature flags (codex 0.154). */
+export const CODEX_OFF = [
+  'shell_tool',
+  'unified_exec',
+  'view_image',
+  'multi_agent',
+  'apps',
+  'plugins',
+  'browser_use',
+  'browser_use_external',
+  'computer_use',
+  'image_generation',
+  'skill_search',
+  'tool_suggest',
+  'goals',
+  'sleep_tool',
+  'in_app_browser',
+  'memories',
+]
+
+const LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your( usage)? limit|too many requests|overloaded|out of extra usage/i
+const NO_LOGIN = /not logged in|please run \/login|unauthori[sz]ed|authentication|invalid api key|oauth token/i
+
+const UNSERVED = /model[^.]{0,60}(not supported|not available|does not exist|not found)|unknown model|invalid model/i
+
+function short(words: string): string {
+  const s = words.replace(/\s+/g, ' ').trim()
+  return s.length > 80 ? `${s.slice(0, 79)}…` : s
+}
+
+/** What a failed run was, as a call's trouble (MOD-64). */
+export function cliTrouble(cli: Cli, words: string, { status, code }: { status?: number; code?: string } = {}): CallError {
+  const said = short(words) || 'it ended without an answer'
+  const as = (t: Trouble, detail = said) => new CallError(`neorouter: ${cli.id}: ${words || said}`, t, detail, status)
+  const seen = status ?? Number(/\b([45]\d\d)\b/.exec(words)?.[1] ?? NaN)
+  const st = Number.isNaN(seen) ? undefined : seen
+  if (code === 'authentication_failed' || st === 401 || st === 403 || (!st && NO_LOGIN.test(words)))
+    return as('key', `not logged in; ${loginHint(cli)} (${said})`)
+  if (code === 'rate_limit' || LIMIT.test(words)) return as('busy')
+  if (code === 'billing_error') return as('credit')
+  if (UNSERVED.test(words)) return as('gone')
+  if (code === 'invalid_request') return as('request')
+  if (code === 'server_error') return as('server')
+  // No status: a 5xx's kinds, so the words can still say gone or loading.
+  return as(troubleOf(st ?? 500, words))
+}
+
+interface Run {
+  parts: AsyncGenerator<LanguageModelV2StreamPart>
+}
+
+/** Lines of a child's stdout, as they come. */
+async function* lines(stream: NodeJS.ReadableStream): AsyncGenerator<string> {
+  let buffer = ''
+  for await (const chunk of stream) {
+    buffer += chunk.toString()
+    const all = buffer.split('\n')
+    buffer = all.pop() ?? ''
+    for (const l of all) if (l.trim()) yield l
+  }
+  if (buffer.trim()) yield buffer
+}
+
+const EMPTY_USAGE: LanguageModelV2Usage = { inputTokens: undefined, outputTokens: undefined, totalTokens: undefined }
+
+/** Claude Code's usage: cache reads and writes are part of the prompt, as navi counts them. */
+function claudeUsage(u: any): LanguageModelV2Usage {
+  if (!u) return EMPTY_USAGE
+  const input = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0)
+  const thought = u.output_tokens_details?.thinking_tokens
+  return {
+    inputTokens: input,
+    outputTokens: u.output_tokens,
+    totalTokens: input + (u.output_tokens ?? 0),
+    ...(typeof u.cache_read_input_tokens === 'number' && { cachedInputTokens: u.cache_read_input_tokens }),
+    ...(typeof thought === 'number' && thought > 0 && { reasoningTokens: thought }),
+  }
+}
+
+function codexUsage(u: any): LanguageModelV2Usage {
+  if (!u) return EMPTY_USAGE
+  return {
+    inputTokens: u.input_tokens,
+    outputTokens: u.output_tokens,
+    totalTokens: (u.input_tokens ?? 0) + (u.output_tokens ?? 0),
+    ...(typeof u.cached_input_tokens === 'number' && { cachedInputTokens: u.cached_input_tokens }),
+    ...(typeof u.reasoning_output_tokens === 'number' && { reasoningTokens: u.reasoning_output_tokens }),
+  }
+}
+
+/** One run of the command, as stream parts after stream-start; throws a CallError on failure. */
+export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved, 'modelId'>, think: boolean | undefined, metadata: unknown): Run {
+  async function* parts(): AsyncGenerator<LanguageModelV2StreamPart> {
+    const path = which(cli.id)
+    if (!path) throw new CallError(`neorouter: no ${cli.id} on PATH`, 'key', `${cli.name} is not installed`)
+    const asked = toAsked(o)
+    // An empty directory to run in: nothing of the user's for it to read.
+    const dir = await mkdtemp(join(tmpdir(), `neorouter-${cli.id}-`))
+    const images: string[] = []
+    if (cli.id === 'codex')
+      for (const [i, p] of asked.parts.entries())
+        if (p.type === 'image') {
+          const file = join(dir, `image-${i}.${p.mediaType.split('/')[1] ?? 'png'}`)
+          await writeFile(file, Buffer.from(p.data, 'base64'))
+          images.push(file)
+        }
+    const instructions = join(dir, 'instructions.md')
+    if (cli.id === 'codex') await writeFile(instructions, asked.system || 'You are a helpful assistant.')
+    const args = cliArgs(cli, { model: r.modelId, system: asked.system, think, dir, images, instructions })
+    if (process.env.NEOROUTER_DEBUG) console.error(cli.id, JSON.stringify(args.filter((a) => a !== asked.system)))
+    const child = spawn(path, args, { cwd: dir, env: envFor(cli, process.env), stdio: ['pipe', 'pipe', 'pipe'] })
+    let stderr = ''
+    child.stderr!.on('data', (c) => (stderr = (stderr + c.toString()).slice(-4000)))
+    let spawnError: Error | undefined
+    child.on('error', (e) => (spawnError = e))
+    const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)))
+    const stop = () => child.kill('SIGTERM')
+    o.abortSignal?.addEventListener('abort', stop, { once: true })
+    child.stdin!.on('error', () => {})
+    if (cli.id === 'claude') {
+      const content = asked.parts.map((p) =>
+        p.type === 'text' ? p : { type: 'image', source: { type: 'base64', media_type: p.mediaType, data: p.data } },
+      )
+      child.stdin!.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n')
+    } else child.stdin!.end(asked.parts.map((p) => (p.type === 'text' ? p.text : '')).join(''))
+
+    const hold = new Holder()
+    const text = 'txt-0'
+    const reasoningId = 'reasoning-0'
+    let texting = false
+    let thinking = false
+    let streamed = false
+    let usage = EMPTY_USAGE
+    let finish: LanguageModelV2FinishReason = 'stop'
+    let failure: CallError | undefined
+    let lastError = ''
+    const say = function* (delta: string): Generator<LanguageModelV2StreamPart> {
+      const out = hold.push(delta)
+      if (!out) return
+      if (thinking) {
+        yield { type: 'reasoning-end', id: reasoningId }
+        thinking = false
+      }
+      if (!texting) yield { type: 'text-start', id: text }
+      texting = true
+      yield { type: 'text-delta', id: text, delta: out }
+    }
+    const thought = function* (delta: string): Generator<LanguageModelV2StreamPart> {
+      if (!delta) return
+      if (!thinking) yield { type: 'reasoning-start', id: reasoningId }
+      thinking = true
+      yield { type: 'reasoning-delta', id: reasoningId, delta }
+    }
+    try {
+      for await (const line of lines(child.stdout!)) {
+        let e: any
+        try {
+          e = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (cli.id === 'claude') {
+          if (e.type === 'stream_event') {
+            const d = e.event?.delta
+            if (e.event?.type === 'content_block_delta' && d?.type === 'text_delta') {
+              streamed = true
+              yield* say(d.text ?? '')
+            } else if (e.event?.type === 'content_block_delta' && d?.type === 'thinking_delta') {
+              streamed = true
+              yield* thought(d.thinking ?? '')
+            } else if (e.event?.type === 'message_delta' && d?.stop_reason === 'max_tokens') finish = 'length'
+          } else if (e.type === 'assistant') {
+            if (e.error) failure ??= cliTrouble(cli, (e.message?.content ?? []).map((c: any) => c.text ?? '').join(' '), { code: e.error })
+            else if (!streamed)
+              for (const c of e.message?.content ?? []) {
+                if (c.type === 'thinking') yield* thought(c.thinking ?? '')
+                if (c.type === 'text') yield* say(c.text ?? '')
+              }
+          } else if (e.type === 'result') {
+            usage = claudeUsage(e.usage)
+            if (e.is_error)
+              failure ??= cliTrouble(cli, String(e.result ?? e.subtype ?? ''), { status: e.api_error_status ?? undefined })
+            if (e.stop_reason === 'max_tokens') finish = 'length'
+          }
+        } else {
+          if (e.type === 'item.completed' && e.item?.type === 'agent_message') {
+            yield* say((streamed ? '\n\n' : '') + (e.item.text ?? ''))
+            streamed = true
+          } else if (e.type === 'item.completed' && e.item?.type === 'reasoning') yield* thought(e.item.text ?? '')
+          else if (e.type === 'turn.completed') usage = codexUsage(e.usage)
+          else if (e.type === 'turn.failed') failure ??= cliTrouble(cli, String(e.error?.message ?? ''))
+          else if (e.type === 'error') lastError = String(e.message ?? '')
+        }
+      }
+      const code = await exited
+      if (spawnError) throw new CallError(`neorouter: ${cli.id}: ${spawnError.message}`, 'key', `${cli.name} could not be started`)
+      if (o.abortSignal?.aborted) throw o.abortSignal.reason
+      if (failure) throw failure
+      if (code !== 0) throw cliTrouble(cli, lastError || stderr.trim().split('\n').at(-1) || `${cli.id} exited ${code}`)
+      const { text: tail, calls } = hold.end()
+      if (tail) {
+        if (thinking) {
+          yield { type: 'reasoning-end', id: reasoningId }
+          thinking = false
+        }
+        if (!texting) yield { type: 'text-start', id: text }
+        texting = true
+        yield { type: 'text-delta', id: text, delta: tail }
+      }
+      if (thinking) yield { type: 'reasoning-end', id: reasoningId }
+      if (texting) yield { type: 'text-end', id: text }
+      for (const c of calls) yield { type: 'tool-call', ...c }
+      if (calls.length) finish = 'tool-calls'
+      yield { type: 'finish', finishReason: finish, usage, providerMetadata: metadata as any }
+    } finally {
+      o.abortSignal?.removeEventListener('abort', stop)
+      if (child.exitCode === null) child.kill('SIGTERM')
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
+  }
+  return { parts: parts() }
+}
+
+function unsupported(o: LanguageModelV2CallOptions): LanguageModelV2CallWarning[] {
+  const w: LanguageModelV2CallWarning[] = []
+  // MOD-63: the commands take no cap, temperature or stop sequence.
+  if (o.maxOutputTokens != null) w.push({ type: 'unsupported-setting', setting: 'maxOutputTokens' })
+  if (o.temperature != null) w.push({ type: 'unsupported-setting', setting: 'temperature' })
+  if (o.topP != null) w.push({ type: 'unsupported-setting', setting: 'topP' })
+  if (o.stopSequences?.length) w.push({ type: 'unsupported-setting', setting: 'stopSequences' })
+  return w
+}
+
+/**
+ * A stream that starts only once the command has said something, so a run
+ * that fails before its answer begins rejects here, and a chain can move on
+ * (MOD-40), as an HTTP status would.
+ */
+export async function cliStream(cli: Cli, o: LanguageModelV2CallOptions, r: Resolved, think: boolean | undefined, metadata: unknown) {
+  const { parts } = runCli(cli, o, r, think, metadata)
+  const first = await parts.next()
+  const warnings = [...unsupported(o), ...toAsked(o).warnings]
+  const stream = new ReadableStream<LanguageModelV2StreamPart>({
+    async start(controller) {
+      controller.enqueue({ type: 'stream-start', warnings })
+      controller.enqueue({ type: 'response-metadata', modelId: r.modelId })
+      try {
+        if (!first.done) controller.enqueue(first.value)
+        for await (const p of parts) controller.enqueue(p)
+        controller.close()
+      } catch (e) {
+        controller.error(e)
+      }
+    },
+    cancel() {
+      void parts.return(undefined)
+    },
+  })
+  return { stream }
+}
+
+/** The same run, collected. */
+export async function cliGenerate(cli: Cli, o: LanguageModelV2CallOptions, r: Resolved, think: boolean | undefined, metadata: unknown) {
+  const content: LanguageModelV2Content[] = []
+  let finishReason: LanguageModelV2FinishReason = 'unknown'
+  let usage = EMPTY_USAGE
+  let text = ''
+  let thought = ''
+  for await (const p of runCli(cli, o, r, think, metadata).parts) {
+    if (p.type === 'text-delta') text += p.delta
+    else if (p.type === 'reasoning-delta') thought += p.delta
+    else if (p.type === 'tool-call') content.push(p)
+    else if (p.type === 'finish') {
+      finishReason = p.finishReason
+      usage = p.usage
+    }
+  }
+  return {
+    content: [
+      ...(thought ? [{ type: 'reasoning' as const, text: thought }] : []),
+      ...(text.trim() ? [{ type: 'text' as const, text: content.length ? text.trimEnd() : text }] : []),
+      ...content,
+    ],
+    finishReason,
+    usage,
+    providerMetadata: metadata as any,
+    response: { modelId: r.modelId },
+    warnings: [...unsupported(o), ...toAsked(o).warnings],
+  }
+}

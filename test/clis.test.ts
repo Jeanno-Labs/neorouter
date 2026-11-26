@@ -1,0 +1,290 @@
+import { test, beforeEach, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { generateText, jsonSchema, streamText, tool } from 'ai'
+import { CallError } from '../src/provider.ts'
+import { Holder, parseCalls, toAsked } from '../src/clis.ts'
+
+/**
+ * Stub `claude` and `codex` commands: each records its argv, stdin, cwd and
+ * environment, then prints what the test put in its out file. `auth status`
+ * and `login status` exit as the test says.
+ */
+const STUB = `#!/usr/bin/env node
+const fs = require('fs'), path = require('path')
+const dir = process.env.STUB_DIR, name = path.basename(process.argv[1]), args = process.argv.slice(2)
+const status = (name === 'claude' && args[0] === 'auth') || (name === 'codex' && args[0] === 'login')
+if (status) process.exit(fs.existsSync(path.join(dir, name + '.out-of-login')) ? 1 : 0)
+let input = ''
+process.stdin.on('data', (c) => (input += c))
+process.stdin.on('end', () => {
+  const at = args.findIndex((a) => a.startsWith('model_instructions_file='))
+  const instructions = at >= 0 ? fs.readFileSync(args[at].split('=').slice(1).join('='), 'utf8') : null
+  fs.writeFileSync(path.join(dir, name + '.call.json'), JSON.stringify({ args, input, cwd: process.cwd(), instructions, key: process.env.ANTHROPIC_API_KEY ?? null }))
+  process.stdout.write(fs.readFileSync(path.join(dir, name + '.out'), 'utf8'))
+  process.exit(Number(fs.readFileSync(path.join(dir, name + '.exit'), 'utf8')))
+})
+`
+
+const realEnv = { HOME: process.env.HOME, PATH: process.env.PATH, QUIET: process.env.NEOROUTER_QUIET, KEY: process.env.ANTHROPIC_API_KEY }
+let dir: string
+
+async function stub(name: 'claude' | 'codex', events: unknown[], exit = 0) {
+  await writeFile(join(dir, `${name}.out`), events.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  await writeFile(join(dir, `${name}.exit`), String(exit))
+}
+
+const called = async (name: string) => JSON.parse(await readFile(join(dir, `${name}.call.json`), 'utf8'))
+
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), 'neorouter-clis-'))
+  const bin = join(dir, 'bin')
+  await mkdir(bin)
+  for (const name of ['claude', 'codex']) {
+    await writeFile(join(bin, name), STUB)
+    await chmod(join(bin, name), 0o755)
+  }
+  await mkdir(join(dir, '.neoai'))
+  process.env.HOME = dir
+  process.env.PATH = `${bin}:${dirname(process.execPath)}`
+  process.env.STUB_DIR = dir
+  process.env.NEOROUTER_QUIET = '1'
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-should-not-reach-claude'
+  const { reset } = await import('../src/index.ts')
+  reset()
+})
+
+after(() => {
+  process.env.HOME = realEnv.HOME
+  process.env.PATH = realEnv.PATH
+  if (realEnv.QUIET === undefined) delete process.env.NEOROUTER_QUIET
+  if (realEnv.KEY === undefined) delete process.env.ANTHROPIC_API_KEY
+  else process.env.ANTHROPIC_API_KEY = realEnv.KEY
+})
+
+const listDir = tool({
+  description: 'List entries in a directory',
+  inputSchema: jsonSchema<{ path: string }>({ type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }),
+})
+
+const claudeText = (text: string) => [
+  { type: 'system', subtype: 'init', model: 'claude-haiku-5-5', tools: [] },
+  ...text.match(/[\s\S]{1,7}/g)!.map((t) => ({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: t } } })),
+  { type: 'assistant', message: { content: [{ type: 'text', text }] } },
+  { type: 'result', subtype: 'success', is_error: false, result: text, usage: { input_tokens: 2, cache_creation_input_tokens: 895, cache_read_input_tokens: 100, output_tokens: 47, output_tokens_details: { thinking_tokens: 0 } } },
+]
+
+// MOD-62: the command's own tools off; navi's in the system prompt; MOD-60: the login, not a key
+test('claude is run with its tools off, navi\'s tools in the prompt, and no API key', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('claude', claudeText('Hello.'))
+  const { text } = await generateText({ model: auto({ provider: 'claude' }), system: 'You are navi.', prompt: 'hi', tools: { list_dir: listDir } })
+  assert.equal(text, 'Hello.')
+  const c = await called('claude')
+  const flag = (f: string) => c.args[c.args.indexOf(f) + 1]
+  assert.ok(c.args.includes('-p'))
+  assert.equal(flag('--tools'), '')
+  assert.equal(flag('--permission-mode'), 'dontAsk')
+  assert.equal(flag('--output-format'), 'stream-json')
+  assert.equal(flag('--input-format'), 'stream-json')
+  for (const f of ['--strict-mcp-config', '--safe-mode', '--disable-slash-commands', '--no-session-persistence']) assert.ok(c.args.includes(f), f)
+  assert.ok(!c.args.includes('--model'), 'the bare id lets the command pick')
+  assert.match(flag('--system-prompt'), /^You are navi\./)
+  assert.match(flag('--system-prompt'), /<tool_call>/)
+  assert.match(flag('--system-prompt'), /"name":"list_dir"/)
+  assert.deepEqual(JSON.parse(c.input), { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } })
+  assert.equal(c.key, null)
+  assert.notEqual(c.cwd, process.cwd())
+})
+
+// MOD-60: claude:<model> pins it; MOD-63: think false asks for low effort
+test('claude:<model> passes the model, and thinking off asks for low effort', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('claude', claudeText('ok'))
+  await generateText({ model: auto({ provider: 'claude', model: 'sonnet', think: false }), prompt: 'hi' })
+  const c = await called('claude')
+  assert.equal(c.args[c.args.indexOf('--model') + 1], 'sonnet')
+  assert.equal(c.args[c.args.indexOf('--effort') + 1], 'low')
+})
+
+// MOD-62: read-only sandbox, codex's tools off, navi's system prompt as its instructions
+test('codex is run read-only with its tools off and navi\'s instructions', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('codex', [
+    { type: 'thread.started', thread_id: 't' },
+    { type: 'turn.started' },
+    { type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: 'Hello.' } },
+    { type: 'turn.completed', usage: { input_tokens: 3765, cached_input_tokens: 1000, output_tokens: 257, reasoning_output_tokens: 227 } },
+  ])
+  const r = await generateText({ model: auto({ provider: 'codex', model: 'gpt-6-luna' }), system: 'You are navi.', prompt: 'hi', tools: { list_dir: listDir } })
+  assert.equal(r.text, 'Hello.')
+  assert.equal(r.usage.inputTokens, 3765)
+  assert.equal(r.usage.cachedInputTokens, 1000)
+  assert.equal(r.usage.reasoningTokens, 227)
+  const c = await called('codex')
+  const flag = (f: string) => c.args[c.args.indexOf(f) + 1]
+  assert.equal(c.args[0], 'exec')
+  assert.ok(c.args.includes('--json'))
+  assert.equal(flag('--sandbox'), 'read-only')
+  assert.equal(flag('--model'), 'gpt-6-luna')
+  for (const f of ['--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check']) assert.ok(c.args.includes(f), f)
+  for (const v of ['approval_policy=never', 'web_search=disabled', 'project_doc_max_bytes=0', 'include_environment_context=false']) assert.ok(c.args.includes(v), v)
+  const off = c.args.flatMap((a: string, i: number) => (a === '--disable' ? [c.args[i + 1]] : []))
+  for (const f of ['shell_tool', 'unified_exec', 'view_image', 'multi_agent', 'apps', 'plugins', 'browser_use', 'computer_use']) assert.ok(off.includes(f), f)
+  assert.equal(c.args.at(-1), '-')
+  assert.equal(c.input, 'hi')
+  assert.match(c.instructions, /^You are navi\./)
+  assert.match(c.instructions, /"name":"list_dir"/)
+  assert.ok(c.cwd.endsWith(flag('-C').split('/').at(-1)), 'run in its own empty directory')
+})
+
+// MOD-62: a <tool_call> block is a tool call, for navi to run
+test('a tool call written in the answer comes back as a tool call', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('claude', claudeText('Looking.\n\n<tool_call>\n{"name": "list_dir", "arguments": {"path": "/tmp"}}\n</tool_call>'))
+  const r = await generateText({ model: auto({ provider: 'claude' }), prompt: 'list /tmp', tools: { list_dir: listDir } })
+  assert.equal(r.finishReason, 'tool-calls')
+  assert.equal(r.toolCalls.length, 1)
+  assert.equal(r.toolCalls[0].toolName, 'list_dir')
+  assert.deepEqual(r.toolCalls[0].input, { path: '/tmp' })
+  assert.equal(r.text, 'Looking.')
+  assert.equal(r.usage.inputTokens, 997)
+  assert.equal(r.usage.cachedInputTokens, 100)
+  assert.equal(r.usage.outputTokens, 47)
+})
+
+// MOD-62: streamed, the text goes on as it comes and the block never shows
+test('streamed, the text arrives in pieces and the call block is held back', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('codex', [
+    { type: 'item.completed', item: { type: 'reasoning', text: 'Need the listing.' } },
+    { type: 'item.completed', item: { type: 'agent_message', text: 'On it.\n<tool_call>\n{"name":"list_dir","arguments":{"path":"/tmp"}}\n</tool_call>' } },
+    { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } },
+  ])
+  const s = streamText({ model: auto({ provider: 'codex' }), prompt: 'list /tmp', tools: { list_dir: listDir } })
+  let text = ''
+  let reasoning = ''
+  const calls: unknown[] = []
+  for await (const p of s.fullStream) {
+    if (p.type === 'text-delta') text += p.text
+    if (p.type === 'reasoning-delta') reasoning += p.text
+    if (p.type === 'tool-call') calls.push(p.input)
+  }
+  assert.equal(text, 'On it.')
+  assert.equal(reasoning, 'Need the listing.')
+  assert.deepEqual(calls, [{ path: '/tmp' }])
+})
+
+test('the holder lets text through and stops at a tool call split across pieces', () => {
+  const plain = new Holder()
+  assert.equal(plain.push('Done.\n'), 'Done.')
+  assert.equal(plain.end().text, '\n')
+  const h = new Holder()
+  assert.equal(h.push('Sure. <to'), 'Sure.')
+  assert.equal(h.push('day> is fine \n\n<tool_'), ' <today> is fine')
+  assert.equal(h.push('call>{"name":"x","arguments":{}}</tool_call>'), '')
+  const end = h.end()
+  assert.equal(end.text, '')
+  assert.equal(end.calls[0].toolName, 'x')
+  assert.equal(end.calls[0].input, '{}')
+})
+
+test('a block that is not a call stays text', () => {
+  assert.deepEqual(parseCalls('see <tool_call>not json</tool_call>').calls, [])
+  assert.equal(parseCalls('see <tool_call>not json</tool_call>').text, 'see <tool_call>not json</tool_call>')
+  const fenced = parseCalls('<tool_call>\n```json\n{"name":"a","arguments":{"n":1}}\n```\n</tool_call>')
+  assert.equal(fenced.calls[0].input, '{"n":1}')
+})
+
+// MOD-62: earlier turns, with their calls and results, go as one transcript
+test('the conversation goes as a transcript, calls and results in tags', () => {
+  const asked = toAsked({
+    prompt: [
+      { role: 'system', content: 'You are navi.' },
+      { role: 'user', content: [{ type: 'text', text: 'list /tmp' }] },
+      { role: 'assistant', content: [{ type: 'reasoning', text: 'secret' }, { type: 'tool-call', toolCallId: 'c1', toolName: 'list_dir', input: { path: '/tmp' } }] },
+      { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c1', toolName: 'list_dir', output: { type: 'text', value: 'a.txt' } }] },
+    ] as any,
+  })
+  assert.equal(asked.system, 'You are navi.')
+  const text = asked.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+  assert.match(text, /<user>\nlist \/tmp\n<\/user>/)
+  assert.match(text, /<tool_call>\n\{"id": "c1", "name": "list_dir", "arguments": \{"path":"\/tmp"\}\}\n<\/tool_call>/)
+  assert.match(text, /<tool_result id="c1" name="list_dir">\na.txt\n<\/tool_result>/)
+  assert.doesNotMatch(text, /secret/)
+})
+
+const fails = (p: PromiseLike<unknown>) => Promise.resolve(p).then(() => assert.fail('it answered'), (e) => e)
+
+// MOD-64: not installed, or not logged in, fails the link with how to fix it
+test('a command not installed or not logged in fails the link and says what to run', async () => {
+  const { diagnose, reset } = await import('../src/index.ts')
+  await writeFile(join(dir, 'claude.out-of-login'), '')
+  assert.equal(await diagnose({ provider: 'claude' }), 'Claude Code is not logged in; run `claude auth login`')
+  await writeFile(join(dir, 'codex.out-of-login'), '')
+  assert.equal(await diagnose({ provider: 'codex' }), 'Codex is not logged in; run `codex login`')
+  process.env.PATH = dirname(process.execPath)
+  reset()
+  assert.equal(await diagnose({ provider: 'claude' }), 'Claude Code is not installed (no `claude` on PATH)')
+})
+
+// MOD-64: a run's failure is a call's trouble, so the chain moves on and says why
+test('a failed run is a CallError: logged out is key, a usage limit busy', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('claude', [
+    { type: 'assistant', error: 'authentication_failed', message: { content: [{ type: 'text', text: 'Not logged in · Please run /login' }] } },
+    { type: 'result', is_error: true, result: 'Not logged in · Please run /login', api_error_status: null },
+  ], 1)
+  let e = await fails(generateText({ model: auto({ provider: 'claude' }), prompt: 'hi', maxRetries: 0 }))
+  assert.ok(e instanceof CallError, String(e))
+  assert.equal(e.trouble, 'key')
+  assert.match(e.detail, /run `claude auth login`/)
+
+  await stub('claude', [
+    { type: 'assistant', error: 'rate_limit', message: { content: [{ type: 'text', text: "You've hit your limit · resets 3pm" }] } },
+    { type: 'result', is_error: true, result: "You've hit your limit · resets 3pm", api_error_status: 429 },
+  ], 1)
+  e = await fails(generateText({ model: auto({ provider: 'claude' }), prompt: 'hi', maxRetries: 0 }))
+  assert.equal(e.trouble, 'busy')
+  assert.equal(e.detail, "You've hit your limit · resets 3pm")
+
+  await stub('codex', [
+    { type: 'error', message: 'Reconnecting... 1/5' },
+    { type: 'turn.failed', error: { message: "unexpected status 429 Too Many Requests: You've hit your usage limit." } },
+  ], 1)
+  e = await fails(generateText({ model: auto({ provider: 'codex' }), prompt: 'hi', maxRetries: 0 }))
+  assert.equal(e.trouble, 'busy')
+
+  await stub('codex', [{ type: 'turn.failed', error: { message: 'unexpected status 401 Unauthorized: Missing bearer or basic authentication in header' } }], 1)
+  e = await fails(generateText({ model: auto({ provider: 'codex' }), prompt: 'hi', maxRetries: 0 }))
+  assert.equal(e.trouble, 'key')
+  assert.match(e.detail, /run `codex login`/)
+
+  await stub('codex', [{ type: 'turn.failed', error: { message: "The 'gpt-9' model is not supported when using Codex with a ChatGPT account." } }], 1)
+  e = await fails(generateText({ model: auto({ provider: 'codex', model: 'gpt-9' }), prompt: 'hi', maxRetries: 0 }))
+  assert.equal(e.trouble, 'gone')
+})
+
+// MOD-40: a run that fails before its answer starts rejects the stream call itself
+test('a streamed run that fails before answering rejects doStream', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('codex', [{ type: 'turn.failed', error: { message: 'unexpected status 503 Service Unavailable' } }], 1)
+  const e = await fails(auto({ provider: 'codex' }).doStream({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }))
+  assert.ok(e instanceof CallError)
+  assert.equal(e.trouble, 'busy')
+})
+
+// MOD-61: the command is never a rung of its own: only a link naming it reaches it
+test('a command is reached only by its own name', async () => {
+  const { probe } = await import('../src/index.ts')
+  const { rungsFor } = await import('../src/resolve.ts')
+  for (const scope of [undefined, 'keyed', 'local', 'running'] as const) assert.ok(!(rungsFor(scope) as string[]).includes('cli'))
+  const r = await probe({ provider: 'claude' })
+  assert.equal(r?.rung, 'cli')
+  assert.equal(r?.local, false)
+  // SRV-11: no endpoint to pass a request to.
+  const { route } = await import('../src/index.ts')
+  assert.equal(await route({ provider: 'claude' }), null)
+})

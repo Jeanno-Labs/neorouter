@@ -31,6 +31,19 @@ including one on another machine:
       "custom": { "homelab": { "baseURL": "http://my-server:8000/v1", "key": "..." } }
     }
 
+`auto({ provider: 'claude' })` and `auto({ provider: 'codex' })` run the Claude
+Code or Codex command once per call, on the user's own login, so a subscription
+answers with no key (`src/clis.ts`; navi's MOD-60 to MOD-64). `model` is passed
+as `--model`; left out, the command picks. The command's own tools are off
+(claude `--tools ""`, codex `--sandbox read-only` with its tool features
+disabled), it runs in an empty directory, and the caller's tools are written
+into the system prompt: the model ends its reply with `<tool_call>` blocks,
+which come back as tool calls, streamed or not. Only a caller naming one gets
+one; no rung reaches it, since every call counts against the subscription. Not
+installed or not logged in fails resolution; a run that fails throws a
+`CallError` (`key` when logged out, `busy` at a usage limit). `route()` has no
+endpoint for it and returns null.
+
 What a process has resolved is remembered, but only while this file stays as
 it was: edit a key or an endpoint and a long-running process picks it up at its
 next request, with no restart.

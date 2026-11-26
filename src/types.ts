@@ -1,4 +1,5 @@
-export type Rung = 'reachable' | 'launched' | 'hosted'
+/** 'cli' is a `claude` or `codex` command on the user's own login (MOD-60). */
+export type Rung = 'reachable' | 'launched' | 'hosted' | 'cli'
 
 export interface Hardware {
   platform: string
@@ -21,6 +22,8 @@ export interface Server {
   native?: 'ollama'
   /** A custom endpoint the user added: usually a self-hosted open model. */
   custom?: true
+  /** A command run per call instead of a server (MOD-60); baseURL is then empty. */
+  cli?: 'claude' | 'codex'
 }
 
 export interface Candidate {

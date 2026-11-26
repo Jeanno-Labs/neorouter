@@ -11,6 +11,7 @@ import { hostedServers, hostedModels } from './hosted.ts'
 import { providerById } from './providers.ts'
 import { chooseListed, fetchModels, onThisMachine, remoteServer } from './remote.ts'
 import { configDir } from './config.ts'
+import { cliAttempt, cliById } from './clis.ts'
 
 export interface Resolved extends Resolution {
   server: Server
@@ -94,7 +95,8 @@ async function resolveOnce(
 ): Promise<Resolved> {
   // A provider or custom endpoint is its own scope (MOD-6): that server or nothing.
   if (provider) {
-    const got = await remoteAttempt(provider, modelId)
+    // Only ever by its own name (MOD-61): it bills a subscription, so no rung reaches it.
+    const got = cliById(provider) ? await cliAttempt(provider, modelId) : await remoteAttempt(provider, modelId)
     if ('failed' in got) throw new Error(`neorouter: ${got.failed}`)
     return got
   }
@@ -270,7 +272,7 @@ export function announce(r: Pick<Resolved, 'backend' | 'modelId' | 'rung' | 'loc
   if (process.env.NEOROUTER_QUIET) return
   const cold = r.coldStartMs ? `, ${(r.coldStartMs / 1000).toFixed(1)}s cold start` : ''
   const gone = r.replaced ? `; ${r.replaced} is gone` : ''
-  const rung = r.rung === 'hosted' && r.local ? 'on this computer' : r.rung
+  const rung = r.rung === 'hosted' && r.local ? 'on this computer' : r.rung === 'cli' ? cliById(r.backend)!.login : r.rung
   const line = `neorouter: ${r.backend} · ${r.modelId} (${rung}${cold}${gone})`
   // MOD-28: said again only when it changed since the last one there.
   const seen = process.env.NEOROUTER_SEEN

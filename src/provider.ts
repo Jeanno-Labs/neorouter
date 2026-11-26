@@ -12,6 +12,7 @@ import { diagnoseBackend, probeBackend, resolveBackend, type Scope } from './res
 import { shutdown } from './launch.ts'
 import { serialize } from './hosted.ts'
 import type { Prefer, Server } from './types.ts'
+import { cliById, cliGenerate, cliStream } from './clis.ts'
 
 function chatEndpoint(server: Server, backend: string): string {
   if (server.native === 'ollama') return `${server.baseURL}/v1/chat/completions`
@@ -445,6 +446,7 @@ class AutoModel implements LanguageModelV2 {
 
   async doGenerate(options: LanguageModelV2CallOptions) {
     const r = await this.ready()
+    if (r.server.cli) return cliGenerate(cliById(r.server.cli)!, options, r, thinkFor(options, this.think), metadata(r))
     const { payload, warnings } = body(options, r, false, this.think)
     const res = await post(chatEndpoint(r.server, r.backend), payload, r, options.abortSignal, retriesOf(options))
     const json = (await res.json()) as any
@@ -485,6 +487,7 @@ class AutoModel implements LanguageModelV2 {
 
   async doStream(options: LanguageModelV2CallOptions) {
     const r = await this.ready()
+    if (r.server.cli) return cliStream(cliById(r.server.cli)!, options, r, thinkFor(options, this.think), metadata(r))
     // The keyless tier accepts `stream: true` and then never sends headers, so
     // on that rung we generate once and emit the result as deltas. Callers get
     // a working stream instead of a hang; only the token-by-token pacing is lost.
@@ -623,7 +626,8 @@ export interface Route {
 /** The chat endpoint auto(options) would call, or null when it resolves to nothing. */
 export async function route(options: AutoOptions = {}): Promise<Route | null> {
   const r = await probe(options)
-  if (!r) return null
+  // A command has no endpoint to send a request to (SRV-11).
+  if (!r || r.server.cli) return null
   return {
     url: chatEndpoint(r.server, r.backend),
     headers: { 'content-type': 'application/json', ...(r.server.auth && { authorization: `Bearer ${r.server.auth}` }) },
