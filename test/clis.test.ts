@@ -46,7 +46,7 @@ beforeEach(async () => {
     await writeFile(join(bin, name), STUB)
     await chmod(join(bin, name), 0o755)
   }
-  await mkdir(join(dir, '.neoai'))
+  await mkdir(join(dir, '.navi'))
   process.env.HOME = dir
   process.env.PATH = `${bin}:${dirname(process.execPath)}`
   process.env.STUB_DIR = dir

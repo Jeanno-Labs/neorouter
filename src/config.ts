@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { PROVIDERS } from './providers.ts'
 
-export const APP = '.neoai'
+export const APP = '.navi'
 
 /**
  * One directory for everything, as ~/.claude and ~/.codex do. Session history is

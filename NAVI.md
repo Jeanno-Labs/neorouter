@@ -23,7 +23,7 @@ custom endpoint, failing rather than falling anywhere else. The providers
 (OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, DeepSeek, Mistral, xAI) are
 one list in `src/providers.ts`, each through its OpenAI-compatible API. A key is
 read from the provider's usual variable (`ANTHROPIC_API_KEY`, …) first, then
-`~/.neoai/config.json`; a custom endpoint is any OpenAI-compatible server,
+`~/.navi/config.json`; a custom endpoint is any OpenAI-compatible server,
 including one on another machine:
 
     {

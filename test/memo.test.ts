@@ -12,9 +12,9 @@ test('a failed link is looked at again after a while; a resolved one is kept', a
   const server = createServer((_req, res) => res.end(JSON.stringify({ data: serving.map((id) => ({ id })) })))
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
   const home = await mkdtemp(join(tmpdir(), 'neorouter-memo-'))
-  await mkdir(join(home, '.neoai'))
+  await mkdir(join(home, '.navi'))
   const baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`
-  await writeFile(join(home, '.neoai', 'config.json'), JSON.stringify({ custom: { box: { baseURL } } }))
+  await writeFile(join(home, '.navi', 'config.json'), JSON.stringify({ custom: { box: { baseURL } } }))
   const realHome = process.env.HOME
   process.env.HOME = home
   process.env.NEOROUTER_QUIET = '1'
@@ -46,8 +46,8 @@ test('a changed config is followed at once: a new endpoint for the same link, wi
   const url = (s: typeof before) => `http://127.0.0.1:${(s.address() as AddressInfo).port}/v1`
   const [oldURL, newURL] = [url(before), url(after)]
   const home = await mkdtemp(join(tmpdir(), 'neorouter-memo-'))
-  await mkdir(join(home, '.neoai'))
-  const file = join(home, '.neoai', 'config.json')
+  await mkdir(join(home, '.navi'))
+  const file = join(home, '.navi', 'config.json')
   await writeFile(file, JSON.stringify({ custom: { box: { baseURL: oldURL } } }))
   const realHome = process.env.HOME
   process.env.HOME = home

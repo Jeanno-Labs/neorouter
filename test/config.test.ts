@@ -8,11 +8,11 @@ import { configDir, readKey, sessionsDir } from '../src/config.ts'
 // One app directory, the way ~/.claude and ~/.codex do it: history is the part
 // you actually want to find, and splitting it across XDG dirs hides it.
 test('everything lives in one directory under home', () => {
-  assert.equal(configDir('/home/me'), '/home/me/.neoai')
+  assert.equal(configDir('/home/me'), '/home/me/.navi')
 })
 
 test('sessions sit beside the config, not in a separate tree', () => {
-  assert.equal(sessionsDir('/home/me'), '/home/me/.neoai/sessions')
+  assert.equal(sessionsDir('/home/me'), '/home/me/.navi/sessions')
 })
 
 test('an environment variable wins over the config file', async () => {

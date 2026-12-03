@@ -47,9 +47,9 @@ async function busyServer() {
   })
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
   const home = await mkdtemp(join(tmpdir(), 'neorouter-trouble-'))
-  await mkdir(join(home, '.neoai'))
+  await mkdir(join(home, '.navi'))
   const baseURL = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`
-  await writeFile(join(home, '.neoai', 'config.json'), JSON.stringify({ custom: { box: { baseURL } } }))
+  await writeFile(join(home, '.navi', 'config.json'), JSON.stringify({ custom: { box: { baseURL } } }))
   return { server, home, chats: () => chats }
 }
 
