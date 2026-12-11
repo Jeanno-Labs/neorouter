@@ -22,8 +22,8 @@ import type { Failed, Resolved } from './resolve.ts'
  *
  * navi is the agent: the command must never run a tool of its own. Its tools
  * are switched off, its sandbox is read-only, it runs in an empty directory,
- * and navi's tools are described in the system prompt and called back as
- * `<tool_call>` blocks, which become the SDK's tool calls (MOD-62).
+ * and navi's tools are described in the system prompt and called back in
+ * blocks of text, which become the SDK's tool calls (MOD-62, MOD-65).
  */
 export interface Cli {
   id: 'claude' | 'codex'
@@ -160,8 +160,41 @@ function outputText(output: any): string {
   return JSON.stringify(output.value ?? output)
 }
 
+/**
+ * How a command's model is asked to write a call (MOD-65). Claude writes its
+ * own form whatever it is asked for, and asked for another it goes on writing
+ * calls until it is cut off.
+ */
+const FORMS: Record<Cli['id'], { how: string; calls: (calls: { id: string; name: string; args: unknown }[]) => string }> = {
+  claude: {
+    how: [
+      'To call one or more, end your reply with one block like this, and write nothing after it:',
+      '<function_calls>',
+      '<invoke name="<tool name>">',
+      '<parameter name="<argument>"><its value; JSON when it is not a string></parameter>',
+      '</invoke>',
+      '</function_calls>',
+    ].join('\n'),
+    // In one block, as it is asked to: what is after a block's end is not read.
+    calls: (calls) => {
+      const given = (args: unknown) => Object.entries(args && typeof args === 'object' ? args : { input: args ?? '' })
+      const invokes = calls.map(({ name, args }) => `<invoke name="${name}">\n${given(args).map(([k, v]) => `<parameter name="${k}">${typeof v === 'string' ? v : JSON.stringify(v)}</parameter>\n`).join('')}</invoke>\n`)
+      return `\n<function_calls>\n${invokes.join('')}</function_calls>`
+    },
+  },
+  codex: {
+    how: [
+      'To call one, end your reply with a block like this, one block per call, and write nothing after the last:',
+      '<tool_call>',
+      '{"name": "<tool name>", "arguments": {<the arguments, as JSON>}}',
+      '</tool_call>',
+    ].join('\n'),
+    calls: (calls) => calls.map(({ id, name, args }) => `\n<tool_call>\n{"id": ${JSON.stringify(id)}, "name": ${JSON.stringify(name)}, "arguments": ${JSON.stringify(args ?? {})}}\n</tool_call>`).join(''),
+  },
+}
+
 /** navi's tools, and how to call them (MOD-62). */
-export function toolPrompt(o: Pick<LanguageModelV2CallOptions, 'tools' | 'toolChoice'>): string {
+export function toolPrompt(o: Pick<LanguageModelV2CallOptions, 'tools' | 'toolChoice'>, cli: Cli['id']): string {
   const tools = (o.tools ?? []).filter((t) => t.type === 'function')
   if (!tools.length || o.toolChoice?.type === 'none') return ''
   const must =
@@ -175,11 +208,8 @@ export function toolPrompt(o: Pick<LanguageModelV2CallOptions, 'tools' | 'toolCh
     '# Tools',
     '',
     'You cannot run anything yourself: you have no tools of your own. The tools below are the only ones, and navi runs them for you.',
-    'To call one, end your reply with a block like this, one block per call, and write nothing after the last:',
-    '<tool_call>',
-    '{"name": "<tool name>", "arguments": {<the arguments, as JSON>}}',
-    '</tool_call>',
-    'navi runs them and sends each result back as <tool_result>. When no tool is needed, answer in plain text, without these tags.' + must,
+    FORMS[cli].how,
+    'navi runs them and sends each result back as <tool_result>, in the same order. When no tool is needed, answer in plain text, without these tags.' + must,
     '',
     'The tools, with their arguments as JSON Schema:',
     ...list,
@@ -191,10 +221,10 @@ export function toolPrompt(o: Pick<LanguageModelV2CallOptions, 'tools' | 'toolCh
  * command takes a single prompt, so earlier turns are written out in tags,
  * tool calls and results included. Thinking is not sent back (MOD-52).
  */
-export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' | 'toolChoice' | 'responseFormat'>): Asked {
+export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' | 'toolChoice' | 'responseFormat'>, cli: Cli['id']): Asked {
   const warnings: LanguageModelV2CallWarning[] = []
   const system = o.prompt.filter((m) => m.role === 'system').map((m) => m.content as string)
-  const tools = toolPrompt(o)
+  const tools = toolPrompt(o, cli)
   if (tools) system.push(tools)
   if (o.responseFormat?.type === 'json')
     system.push(`Answer with JSON only, no prose and no code fence${o.responseFormat.schema ? `, matching this JSON Schema: ${JSON.stringify(o.responseFormat.schema)}` : ''}.`)
@@ -222,6 +252,8 @@ export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' |
     return { system: system.join('\n\n'), parts, warnings }
   }
   text('The conversation so far, oldest first. Your own earlier replies are in <assistant>. Write the assistant\'s next reply.\n')
+  // Results come as they finish, and Claude's calls carry no id to tell them by.
+  let order: string[] = []
   for (const m of rest) {
     if (m.role === 'user') {
       text('\n<user>\n')
@@ -229,16 +261,13 @@ export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' |
       text('\n</user>\n')
     } else if (m.role === 'assistant') {
       text('\n<assistant>\n')
-      for (const p of m.content) {
-        if (p.type === 'text') text(p.text)
-        else if (p.type === 'tool-call') {
-          const args = typeof p.input === 'string' ? p.input : JSON.stringify(p.input ?? {})
-          text(`\n<tool_call>\n{"id": ${JSON.stringify(p.toolCallId)}, "name": ${JSON.stringify(p.toolName)}, "arguments": ${args}}\n</tool_call>`)
-        }
-      }
+      for (const p of m.content) if (p.type === 'text') text(p.text)
+      const made = m.content.flatMap((p) => (p.type === 'tool-call' ? [{ id: p.toolCallId, name: p.toolName, args: typeof p.input === 'string' ? (parsed(p.input) ?? p.input) : p.input }] : []))
+      if (made.length) text(FORMS[cli].calls(made))
+      order = made.map((c) => c.id)
       text('\n</assistant>\n')
     } else if (m.role === 'tool') {
-      for (const p of m.content) {
+      for (const p of m.content.toSorted((a, b) => order.indexOf(a.toolCallId) - order.indexOf(b.toolCallId))) {
         text(`\n<tool_result id=${JSON.stringify(p.toolCallId)} name=${JSON.stringify(p.toolName)}>\n${outputText(p.output)}\n`)
         const out = p.output as any
         if (out?.type === 'content') for (const v of out.value) if (v.type === 'media') image(v.data, v.mediaType)
@@ -251,14 +280,54 @@ export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' |
 
 // ---- Tool calls in the answer ----
 
-const OPEN = '<tool_call>'
-const BLOCK = /<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)/g
+const OPENS = ['<tool_call>', '<function_calls>', '<invoke name="']
+const CALL = /<tool_call>\s*([\s\S]*?)\s*(?:<\/tool_call>|$)|<invoke name="([^"]+)"[^>]*>/g
+const PARAMETER = /\s*<parameter name="([^"]+)"[^>]*>/y
+const CLOSE = /\s*<\/invoke>/y
+/** Where a value may end: before the next one, or the call's own end. */
+const VALUE_END = /<\/parameter>(?=\s*(?:<parameter name="|<\/invoke>))/g
+const ENDED = '</function_calls>'
+
+type Tools = LanguageModelV2CallOptions['tools']
+
+function parsed(json: string): unknown {
+  try {
+    return JSON.parse(json)
+  } catch {
+    return undefined
+  }
+}
+
+/** The JSON types a schema allows; none when it does not say. */
+function kindsOf(schema: any, root: any, depth = 0): string[] {
+  if (!schema || typeof schema !== 'object' || depth > 8) return []
+  const kind = (v: unknown) => (v === null ? 'null' : Array.isArray(v) ? 'array' : typeof v)
+  const at = typeof schema.$ref === 'string' && schema.$ref.startsWith('#/') ? schema.$ref.slice(2).split('/').reduce((s: any, k: string) => s?.[k], root) : undefined
+  return [
+    ...[schema.type ?? []].flat(),
+    ...(schema.enum ?? []).map(kind),
+    ...('const' in schema ? [kind(schema.const)] : []),
+    ...[at, ...(schema.anyOf ?? []), ...(schema.oneOf ?? []), ...(schema.allOf ?? [])].flatMap((s) => kindsOf(s, root, depth + 1)),
+  ]
+}
+
+/** A value as its tool's schema has it: where text is allowed it stays text, unless only another type reads so. */
+function valueFor(schema: any, key: string, raw: string): unknown {
+  const kinds = kindsOf(schema?.properties?.[key], schema)
+  const value = parsed(raw)
+  if (value === undefined) return raw
+  if (!kinds.includes('string')) return value
+  const kind = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
+  return ['null', 'array', 'object'].includes(kind) && kinds.includes(kind) ? value : raw
+}
 
 export interface Call {
   toolCallId: string
   toolName: string
   input: string
 }
+
+const newId = () => `call_${randomUUID().slice(0, 8)}`
 
 function callFrom(raw: string): Call | null {
   const body = raw.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '')
@@ -272,49 +341,111 @@ function callFrom(raw: string): Call | null {
   if (typeof name !== 'string' || !name) return null
   const args = j.arguments ?? j.parameters ?? j.input ?? {}
   return {
-    toolCallId: `call_${randomUUID().slice(0, 8)}`,
+    toolCallId: newId(),
     toolName: name,
     // Raw JSON text: the SDK checks it against the tool's schema.
     input: typeof args === 'string' ? args : JSON.stringify(args),
   }
 }
 
-/** An answer's text and the tool calls written into it; a block that is not a call stays text. */
-export function parseCalls(answer: string): { text: string; calls: Call[] } {
+/**
+ * An answer's text and the tool calls written into it, in either form
+ * (MOD-65); a block that is not a call stays text. Words after the first call
+ * are dropped, and so are calls after the block's end: they were written
+ * without the results, or with made-up ones.
+ */
+export function parseCalls(answer: string, tools?: Tools): { text: string; calls: Call[] } {
   const calls: Call[] = []
-  const text = answer.replace(BLOCK, (whole, body: string) => {
-    const call = callFrom(body)
-    if (!call) return whole
-    calls.push(call)
-    return ''
-  })
-  return { text: calls.length ? text.trimEnd() : text, calls }
+  const seen = new Set<string>()
+  let text = answer
+  CALL.lastIndex = 0
+  for (let m = CALL.exec(answer); m; m = CALL.exec(answer)) {
+    const [whole, json, name] = m
+    let call: Call | null
+    if (name === undefined) {
+      call = callFrom(json)
+      if (!call && json.startsWith('<')) CALL.lastIndex = m.index + '<tool_call>'.length
+    } else {
+      if (!tools?.length || quoted(answer, m.index)) continue
+      const read = invoked(answer, m.index + whole.length, name, tools)
+      // Past one that cannot be read, what looks like a call may be its content.
+      if (!read) break
+      CALL.lastIndex = read.end
+      call = tools.some((t) => t.name === name) ? read.call : null
+    }
+    if (!call) continue
+    if (!calls.length) text = answer.slice(0, m.index).replace(/<(function_calls|tool_call)>\s*$/, '').trimEnd()
+    // Claude goes on writing the same call, or writes it again in the other form.
+    const key = `${call.toolName} ${call.input}`
+    if (!seen.has(key) || (name === undefined && !seen.has(`<invoke> ${key}`))) calls.push(call)
+    seen.add(key)
+    if (name !== undefined) seen.add(`<invoke> ${key}`)
+    const rest = answer.slice(CALL.lastIndex).trimStart()
+    if (rest.startsWith(ENDED) && !/^\s*<(function_calls>|invoke name=")/.test(rest.slice(ENDED.length))) break
+  }
+  return { text, calls }
+}
+
+/** Whether what is at `at` is in a code block or span: an example, not a call. */
+function quoted(answer: string, at: number): boolean {
+  const before = answer.slice(0, at)
+  return (before.match(/^ {0,3}(```|~~~)/gm)?.length ?? 0) % 2 === 1 || before.endsWith('`')
+}
+
+/** The call whose `<invoke>` tag ends at `at`, and where it ends; null when it cannot be told. */
+function invoked(answer: string, at: number, toolName: string, tools: NonNullable<Tools>): { call: Call; end: number } | null {
+  const tool = tools.find((t) => t.name === toolName)
+  const schema = tool?.type === 'function' ? tool.inputSchema : undefined
+  const args: Record<string, unknown> = {}
+  let sure = true
+  for (;;) {
+    PARAMETER.lastIndex = at
+    const p = PARAMETER.exec(answer)
+    if (!p) break
+    const from = PARAMETER.lastIndex
+    const ends = [...answer.slice(from).matchAll(VALUE_END)].map((e) => answer.slice(from, from + e.index))
+    if (!ends.length) return null
+    // A value may hold calls itself, such as a file about them: it ends where those in it are closed.
+    const value = ends.find((v) => v.split('<parameter name="').length === v.split('</parameter>').length)
+    sure &&= value !== undefined
+    args[p[1]] = valueFor(schema, p[1], value ?? ends[0])
+    at = from + (value ?? ends[0]).length + '</parameter>'.length
+  }
+  CLOSE.lastIndex = at
+  if (!CLOSE.test(answer)) return null
+  const end = CLOSE.lastIndex
+  if (!sure && !/^\s*($|<\/function_calls>|<invoke name=")/.test(answer.slice(end))) return null
+  return { call: { toolCallId: newId(), toolName, input: JSON.stringify(args) }, end }
 }
 
 /**
  * Streams text on, holding only trailing whitespace and what could still be
- * the start of a `<tool_call>`; from one on, the rest is held for parseCalls
+ * the start of a call; from one on, the rest is held for parseCalls
  * at the end.
  */
 export class Holder {
   private all = ''
   private sent = 0
   private held = false
+  private tools: Tools
+
+  constructor(tools?: Tools) {
+    this.tools = tools
+  }
 
   push(delta: string): string {
     this.all += delta
     if (this.held) return ''
-    const at = this.all.indexOf(OPEN, this.sent)
-    if (at >= 0) this.held = true
+    const opens = this.tools?.length ? OPENS : OPENS.slice(0, 1)
+    const at = Math.min(...opens.map((o) => this.all.indexOf(o, this.sent)).map((i) => (i < 0 ? Infinity : i)))
+    if (at < Infinity) this.held = true
     let to = at
-    if (at < 0) {
-      let keep = 0
-      for (let n = Math.min(OPEN.length - 1, this.all.length); n > 0; n--)
-        if (OPEN.startsWith(this.all.slice(-n))) {
-          keep = n
-          break
-        }
-      to = this.all.length - keep
+    if (at === Infinity) {
+      const keep = opens.map((o) => {
+        for (let n = Math.min(o.length - 1, this.all.length); n > 0; n--) if (o.startsWith(this.all.slice(-n))) return n
+        return 0
+      })
+      to = this.all.length - Math.max(...keep)
     }
     // Whitespace too: before a call it is dropped, not sent.
     while (to > this.sent && /\s/.test(this.all[to - 1])) to--
@@ -323,7 +454,7 @@ export class Holder {
 
   /** What is left to say, and the calls. */
   end(): { text: string; calls: Call[] } {
-    return parseCalls(this.all.slice(this.sent))
+    return parseCalls(this.all.slice(this.sent), this.tools)
   }
 
   private flush(to: number): string {
@@ -473,7 +604,7 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
   async function* parts(): AsyncGenerator<LanguageModelV2StreamPart> {
     const path = which(cli.id)
     if (!path) throw new CallError(`neorouter: no ${cli.id} on PATH`, 'key', `${cli.name} is not installed`)
-    const asked = toAsked(o)
+    const asked = toAsked(o, cli.id)
     // An empty directory to run in: nothing of the user's for it to read.
     const dir = await mkdtemp(join(tmpdir(), `neorouter-${cli.id}-`))
     const images: string[] = []
@@ -504,7 +635,7 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
       child.stdin!.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n')
     } else child.stdin!.end(asked.parts.map((p) => (p.type === 'text' ? p.text : '')).join(''))
 
-    const hold = new Holder()
+    const hold = new Holder(o.toolChoice?.type === 'none' ? undefined : o.tools)
     const text = 'txt-0'
     const reasoningId = 'reasoning-0'
     let texting = false
@@ -619,7 +750,7 @@ function unsupported(o: LanguageModelV2CallOptions): LanguageModelV2CallWarning[
 export async function cliStream(cli: Cli, o: LanguageModelV2CallOptions, r: Resolved, think: boolean | undefined, metadata: unknown) {
   const { parts } = runCli(cli, o, r, think, metadata)
   const first = await parts.next()
-  const warnings = [...unsupported(o), ...toAsked(o).warnings]
+  const warnings = [...unsupported(o), ...toAsked(o, cli.id).warnings]
   const stream = new ReadableStream<LanguageModelV2StreamPart>({
     async start(controller) {
       controller.enqueue({ type: 'stream-start', warnings })
@@ -665,6 +796,6 @@ export async function cliGenerate(cli: Cli, o: LanguageModelV2CallOptions, r: Re
     usage,
     providerMetadata: metadata as any,
     response: { modelId: r.modelId },
-    warnings: [...unsupported(o), ...toAsked(o).warnings],
+    warnings: [...unsupported(o), ...toAsked(o, cli.id).warnings],
   }
 }

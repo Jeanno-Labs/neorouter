@@ -92,7 +92,8 @@ test('claude is run with its tools off, navi\'s tools in the prompt, and no API 
   for (const f of ['--strict-mcp-config', '--safe-mode', '--disable-slash-commands', '--no-session-persistence']) assert.ok(c.args.includes(f), f)
   assert.ok(!c.args.includes('--model'), 'the bare id lets the command pick')
   assert.match(flag('--system-prompt'), /^You are navi\./)
-  assert.match(flag('--system-prompt'), /<tool_call>/)
+  assert.match(flag('--system-prompt'), /<invoke name="<tool name>">/)
+  assert.doesNotMatch(flag('--system-prompt'), /<tool_call>/)
   assert.match(flag('--system-prompt'), /"name":"list_dir"/)
   assert.deepEqual(JSON.parse(c.input), { type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } })
   assert.equal(c.key, null)
@@ -137,6 +138,7 @@ test('codex is run read-only with its tools off and navi\'s instructions', async
   assert.equal(c.input, 'hi')
   assert.match(c.instructions, /^You are navi\./)
   assert.match(c.instructions, /"name":"list_dir"/)
+  assert.match(c.instructions, /<tool_call>/)
   assert.ok(c.cwd.endsWith(flag('-C').split('/').at(-1)), 'run in its own empty directory')
 })
 
@@ -198,22 +200,128 @@ test('a block that is not a call stays text', () => {
   assert.equal(fenced.calls[0].input, '{"n":1}')
 })
 
+const tools = [
+  {
+    type: 'function',
+    name: 'grep',
+    inputSchema: {
+      type: 'object',
+      properties: { pattern: { type: 'string' }, path: { type: 'string' }, limit: { type: 'number' }, flags: { type: 'array', items: { type: 'string' } }, deep: { anyOf: [{ type: 'boolean' }, { type: 'null' }] } },
+    },
+  },
+] as any
+const read = (answer: string) => {
+  const { text, calls } = parseCalls(answer, tools)
+  return { text, calls: calls.map((c) => [c.toolName, JSON.parse(c.input)]) }
+}
+const grep = (pattern: string) => `<invoke name="grep">\n<parameter name="pattern">${pattern}</parameter>\n</invoke>\n`
+
+// MOD-65: Claude's own form, with the opening tag it leaves out or not
+test('calls in Claude\'s own form are read, several at once', () => {
+  assert.deepEqual(read(`Looking.\n\n<function_calls>\n${grep('a')}${grep('b')}</function_calls>`), { text: 'Looking.', calls: [['grep', { pattern: 'a' }], ['grep', { pattern: 'b' }]] })
+  assert.deepEqual(read(`${grep('a')}</invoke>\n`), { text: '', calls: [['grep', { pattern: 'a' }]] })
+})
+
+test('a value is what its schema says, and text stays exactly as written', () => {
+  const call = '<invoke name="grep"><parameter name="pattern">42</parameter><parameter name="path">\n  {"a": 1}\n</parameter><parameter name="limit">3</parameter><parameter name="flags">["i"]</parameter><parameter name="deep">true</parameter></invoke>'
+  assert.deepEqual(read(call).calls, [['grep', { pattern: '42', path: '\n  {"a": 1}\n', limit: 3, flags: ['i'], deep: true }]])
+  const nested = 'see <invoke name="x"> and </parameter> here'
+  assert.deepEqual(read(grep(nested)).calls, [['grep', { pattern: nested }]])
+  assert.deepEqual(read('<invoke name="grep"><parameter name="limit">many</parameter></invoke>').calls, [['grep', { limit: 'many' }]])
+})
+
+test('a call written twice, in one form or both, is one call', () => {
+  assert.deepEqual(read(`${grep('a').repeat(150)}`).calls, [['grep', { pattern: 'a' }]])
+  assert.deepEqual(read(`${grep('a')}\nI need the format given.\n<tool_call>\n{"name": "grep", "arguments": {"pattern": "a"}}\n</tool_call>`), { text: '', calls: [['grep', { pattern: 'a' }]] })
+})
+
+test('what follows the end of the calls is dropped', () => {
+  assert.deepEqual(read(`<function_calls>\n${grep('a')}</function_calls>\n<tool_result>made up</tool_result>\n${grep('b')}`), { text: '', calls: [['grep', { pattern: 'a' }]] })
+})
+
+test('a value may hold calls itself, and none of them is run', () => {
+  const example = `${grep('x')}and\n${grep('y')}`
+  assert.deepEqual(read(`<function_calls>\n<invoke name="grep">\n<parameter name="path">${example}</parameter>\n<parameter name="pattern">a</parameter>\n</invoke>\n</function_calls>`).calls, [['grep', { path: example, pattern: 'a' }]])
+  // Cut short, or its end in doubt: nothing of it is a call.
+  for (const answer of [`<invoke name="grep">\n<parameter name="path">${example}`, `<invoke name="grep">\n<parameter name="path">a </parameter></parameter>\n</invoke> b ${grep('x')}</parameter>\n</invoke>`])
+    assert.deepEqual(read(answer), { text: answer, calls: [] })
+  assert.deepEqual(read(`<tool_call>{"name": "grep", "arguments": {"pattern": "${grep('x')}</tool_call>`).calls, [])
+})
+
+test('an example of a call, or one of no tool given, stays text', () => {
+  for (const answer of [`Like this:\n\n\`\`\`xml\n${grep('a')}\`\`\`\n\nIt searches.`, `Write \`${grep('a').trim()}\` to search.`, '<invoke name="rm"><parameter name="path">/</parameter></invoke>'])
+    assert.deepEqual(read(answer), { text: answer, calls: [] })
+})
+
+test('blocks one after another are all read; the same <tool_call> twice is two calls', () => {
+  assert.deepEqual(read(`<function_calls>\n${grep('a')}</function_calls>\n<function_calls>\n${grep('b')}</function_calls>`).calls.length, 2)
+  assert.deepEqual(read(`<tool_call>\n${grep('a')}</tool_call>`), { text: '', calls: [['grep', { pattern: 'a' }]] })
+  assert.equal(read('<tool_call>{"name": "press", "arguments": {"key": "Tab"}}</tool_call>\n'.repeat(2)).calls.length, 2)
+})
+
+test('null, unions and references are read as their schema allows', () => {
+  const t = [{ type: 'function', name: 't', inputSchema: { $defs: { o: { type: 'object' } }, properties: { n: { anyOf: [{ type: 'number' }, { type: 'null' }] }, s: { type: ['string', 'null'] }, l: { anyOf: [{ type: 'string' }, { type: 'array' }] }, r: { $ref: '#/$defs/o' }, any: {} } } }] as any
+  const of = (key: string, value: string) => JSON.parse(parseCalls(`<invoke name="t"><parameter name="${key}">${value}</parameter></invoke>`, t).calls[0].input)[key]
+  assert.equal(of('n', 'null'), null)
+  assert.equal(of('s', 'null'), null)
+  assert.equal(of('s', '42'), '42')
+  assert.deepEqual(of('l', '["a"]'), ['a'])
+  assert.equal(of('l', 'a'), 'a')
+  assert.deepEqual(of('r', '{"a":1}'), { a: 1 })
+  assert.deepEqual(of('any', '[1]'), [1])
+})
+
+test('a call cut short, or with no tools to call, stays text', () => {
+  const cut = '<invoke name="grep">\n<parameter name="pattern">a'
+  assert.deepEqual(read(cut), { text: cut, calls: [] })
+  assert.deepEqual(parseCalls(grep('a')), { text: grep('a'), calls: [] })
+})
+
+// MOD-65: it never shows, split across pieces or not
+test('a call in Claude\'s own form comes back as a tool call, streamed', async () => {
+  const { auto } = await import('../src/index.ts')
+  await stub('claude', claudeText('Looking.\n\n<invoke name="list_dir">\n<parameter name="path">/tmp</parameter>\n</invoke>\n</function_calls>'))
+  const s = streamText({ model: auto({ provider: 'claude' }), prompt: 'list /tmp', tools: { list_dir: listDir } })
+  let text = ''
+  const calls: unknown[] = []
+  for await (const p of s.fullStream) {
+    if (p.type === 'text-delta') text += p.text
+    if (p.type === 'tool-call') calls.push(p.input)
+  }
+  assert.equal(text, 'Looking.')
+  assert.deepEqual(calls, [{ path: '/tmp' }])
+  assert.equal(await s.finishReason, 'tool-calls')
+})
+
 // MOD-62: earlier turns, with their calls and results, go as one transcript
 test('the conversation goes as a transcript, calls and results in tags', () => {
-  const asked = toAsked({
+  const asked = (cli: 'claude' | 'codex') => toAsked({
     prompt: [
       { role: 'system', content: 'You are navi.' },
       { role: 'user', content: [{ type: 'text', text: 'list /tmp' }] },
       { role: 'assistant', content: [{ type: 'reasoning', text: 'secret' }, { type: 'tool-call', toolCallId: 'c1', toolName: 'list_dir', input: { path: '/tmp' } }] },
       { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'c1', toolName: 'list_dir', output: { type: 'text', value: 'a.txt' } }] },
     ] as any,
-  })
-  assert.equal(asked.system, 'You are navi.')
-  const text = asked.parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+  }, cli)
+  assert.equal(asked('codex').system, 'You are navi.')
+  const said = (cli: 'claude' | 'codex') => asked(cli).parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+  const text = said('codex')
   assert.match(text, /<user>\nlist \/tmp\n<\/user>/)
   assert.match(text, /<tool_call>\n\{"id": "c1", "name": "list_dir", "arguments": \{"path":"\/tmp"\}\}\n<\/tool_call>/)
   assert.match(text, /<tool_result id="c1" name="list_dir">\na.txt\n<\/tool_result>/)
+  // MOD-65: as the model is asked to write them.
+  assert.match(said('claude'), /<function_calls>\n<invoke name="list_dir">\n<parameter name="path">\/tmp<\/parameter>\n<\/invoke>\n<\/function_calls>/)
   assert.doesNotMatch(text, /secret/)
+})
+
+// MOD-65: results come as they finish; Claude's calls have no id to tell them by
+test('several calls go in one block, their results in the same order', () => {
+  const call = (id: string, input: unknown) => ({ type: 'tool-call', toolCallId: id, toolName: 'read_file', input })
+  const result = (id: string) => ({ type: 'tool-result', toolCallId: id, toolName: 'read_file', output: { type: 'text', value: `of ${id}` } })
+  const { parts } = toAsked({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }, { role: 'assistant', content: [call('c1', { path: 'a' }), call('c2', '{"pa')] }, { role: 'tool', content: [result('c2'), result('c1')] }] as any }, 'claude')
+  const text = parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+  assert.match(text, /<function_calls>\n<invoke name="read_file">\n<parameter name="path">a<\/parameter>\n<\/invoke>\n<invoke name="read_file">\n<parameter name="input">\{"pa<\/parameter>\n<\/invoke>\n<\/function_calls>/)
+  assert.ok(text.indexOf('of c1') < text.indexOf('of c2'))
 })
 
 const fails = (p: PromiseLike<unknown>) => Promise.resolve(p).then(() => assert.fail('it answered'), (e) => e)
