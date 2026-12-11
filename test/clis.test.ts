@@ -239,6 +239,38 @@ test('what follows the end of the calls is dropped', () => {
   assert.deepEqual(read(`<function_calls>\n${grep('a')}</function_calls>\n<tool_result>made up</tool_result>\n${grep('b')}`), { text: '', calls: [['grep', { pattern: 'a' }]] })
 })
 
+test('a value may hold calls itself, and none of them is run', () => {
+  const example = `${grep('x')}and\n${grep('y')}`
+  assert.deepEqual(read(`<function_calls>\n<invoke name="grep">\n<parameter name="path">${example}</parameter>\n<parameter name="pattern">a</parameter>\n</invoke>\n</function_calls>`).calls, [['grep', { path: example, pattern: 'a' }]])
+  // Cut short, or its end in doubt: nothing of it is a call.
+  for (const answer of [`<invoke name="grep">\n<parameter name="path">${example}`, `<invoke name="grep">\n<parameter name="path">a </parameter></parameter>\n</invoke> b ${grep('x')}</parameter>\n</invoke>`])
+    assert.deepEqual(read(answer), { text: answer, calls: [] })
+  assert.deepEqual(read(`<tool_call>{"name": "grep", "arguments": {"pattern": "${grep('x')}</tool_call>`).calls, [])
+})
+
+test('an example of a call, or one of no tool given, stays text', () => {
+  for (const answer of [`Like this:\n\n\`\`\`xml\n${grep('a')}\`\`\`\n\nIt searches.`, `Write \`${grep('a').trim()}\` to search.`, '<invoke name="rm"><parameter name="path">/</parameter></invoke>'])
+    assert.deepEqual(read(answer), { text: answer, calls: [] })
+})
+
+test('blocks one after another are all read; the same <tool_call> twice is two calls', () => {
+  assert.deepEqual(read(`<function_calls>\n${grep('a')}</function_calls>\n<function_calls>\n${grep('b')}</function_calls>`).calls.length, 2)
+  assert.deepEqual(read(`<tool_call>\n${grep('a')}</tool_call>`), { text: '', calls: [['grep', { pattern: 'a' }]] })
+  assert.equal(read('<tool_call>{"name": "press", "arguments": {"key": "Tab"}}</tool_call>\n'.repeat(2)).calls.length, 2)
+})
+
+test('null, unions and references are read as their schema allows', () => {
+  const t = [{ type: 'function', name: 't', inputSchema: { $defs: { o: { type: 'object' } }, properties: { n: { anyOf: [{ type: 'number' }, { type: 'null' }] }, s: { type: ['string', 'null'] }, l: { anyOf: [{ type: 'string' }, { type: 'array' }] }, r: { $ref: '#/$defs/o' }, any: {} } } }] as any
+  const of = (key: string, value: string) => JSON.parse(parseCalls(`<invoke name="t"><parameter name="${key}">${value}</parameter></invoke>`, t).calls[0].input)[key]
+  assert.equal(of('n', 'null'), null)
+  assert.equal(of('s', 'null'), null)
+  assert.equal(of('s', '42'), '42')
+  assert.deepEqual(of('l', '["a"]'), ['a'])
+  assert.equal(of('l', 'a'), 'a')
+  assert.deepEqual(of('r', '{"a":1}'), { a: 1 })
+  assert.deepEqual(of('any', '[1]'), [1])
+})
+
 test('a call cut short, or with no tools to call, stays text', () => {
   const cut = '<invoke name="grep">\n<parameter name="pattern">a'
   assert.deepEqual(read(cut), { text: cut, calls: [] })
@@ -280,6 +312,16 @@ test('the conversation goes as a transcript, calls and results in tags', () => {
   // MOD-65: as the model is asked to write them.
   assert.match(said('claude'), /<function_calls>\n<invoke name="list_dir">\n<parameter name="path">\/tmp<\/parameter>\n<\/invoke>\n<\/function_calls>/)
   assert.doesNotMatch(text, /secret/)
+})
+
+// MOD-65: results come as they finish; Claude's calls have no id to tell them by
+test('several calls go in one block, their results in the same order', () => {
+  const call = (id: string, input: unknown) => ({ type: 'tool-call', toolCallId: id, toolName: 'read_file', input })
+  const result = (id: string) => ({ type: 'tool-result', toolCallId: id, toolName: 'read_file', output: { type: 'text', value: `of ${id}` } })
+  const { parts } = toAsked({ prompt: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }, { role: 'assistant', content: [call('c1', { path: 'a' }), call('c2', '{"pa')] }, { role: 'tool', content: [result('c2'), result('c1')] }] as any }, 'claude')
+  const text = parts.map((p) => (p.type === 'text' ? p.text : '')).join('')
+  assert.match(text, /<function_calls>\n<invoke name="read_file">\n<parameter name="path">a<\/parameter>\n<\/invoke>\n<invoke name="read_file">\n<parameter name="input">\{"pa<\/parameter>\n<\/invoke>\n<\/function_calls>/)
+  assert.ok(text.indexOf('of c1') < text.indexOf('of c2'))
 })
 
 const fails = (p: PromiseLike<unknown>) => Promise.resolve(p).then(() => assert.fail('it answered'), (e) => e)
