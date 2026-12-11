@@ -37,8 +37,10 @@ answers with no key (`src/clis.ts`; navi's MOD-60 to MOD-64). `model` is passed
 as `--model`; left out, the command picks. The command's own tools are off
 (claude `--tools ""`, codex `--sandbox read-only` with its tool features
 disabled), it runs in an empty directory, and the caller's tools are written
-into the system prompt: the model ends its reply with `<tool_call>` blocks,
-which come back as tool calls, streamed or not. Only a caller naming one gets
+into the system prompt: the model ends its reply with calls written as text,
+which come back as tool calls, streamed or not. Claude is asked for its own
+`<invoke>` form, which it writes whatever it is asked for, and Codex for JSON in
+`<tool_call>`; both are read from either (MOD-65). Only a caller naming one gets
 one; no rung reaches it, since every call counts against the subscription. Not
 installed or not logged in fails resolution; a run that fails throws a
 `CallError` (`key` when logged out, `busy` at a usage limit). `route()` has no
