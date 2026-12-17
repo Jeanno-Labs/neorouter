@@ -204,7 +204,7 @@ function body(o: LanguageModelV2CallOptions, r: Resolved, stream: boolean, think
       ...(o.topP != null && { top_p: o.topP }),
       ...(o.stopSequences?.length && { stop: o.stopSequences }),
       ...(tools?.length && { tools }),
-      ...(o.toolChoice?.type === 'required' && { tool_choice: 'required' }),
+      ...(tools?.length && (o.toolChoice?.type === 'required' || o.toolChoice?.type === 'none') && { tool_choice: o.toolChoice.type }),
       ...thinkingOff(r.server, thinkFor(o, think)),
       ...(responseFormat(o) && { response_format: responseFormat(o) }),
       // Pollinations asks callers to identify themselves; harmless elsewhere.

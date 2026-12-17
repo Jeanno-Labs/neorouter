@@ -5,7 +5,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { streamText } from 'ai'
+import { jsonSchema, streamText, tool } from 'ai'
 
 // A stream asks for its token counts; a server that refuses the field is asked again without it.
 test('a stream asks for usage, and a server that refuses it is asked without', async () => {
@@ -42,6 +42,10 @@ test('a stream asks for usage, and a server that refuses it is asked without', a
     reset()
     assert.equal(await ask(), 5)
     assert.deepEqual(bodies.at(-1).stream_options, { include_usage: true })
+    // HAR-19: told there are to be no calls, a server still needs the tools the calls before were made with.
+    const tools = { t: tool({ inputSchema: jsonSchema({ type: 'object' }) }) }
+    for (const toolChoice of ['none', 'auto'] as const) await streamText({ model: auto({ provider: 'box', model: 'm1' }), prompt: 'x', tools, toolChoice }).text
+    assert.deepEqual(bodies.slice(-2).map((b) => [b.tool_choice, b.tools.length]), [['none', 1], [undefined, 1]])
   } finally {
     process.env.HOME = realHome
     server.close()
