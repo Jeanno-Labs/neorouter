@@ -32,7 +32,7 @@ including one on another machine:
     }
 
 `auto({ provider: 'claude' })` and `auto({ provider: 'codex' })` run the Claude
-Code or Codex command once per call, on the user's own login, so a subscription
+Code or Codex command, on the user's own login, so a subscription
 answers with no key (`src/clis.ts`; navi's MOD-60 to MOD-64). `model` is passed
 as `--model`; left out, the command picks. The command's own tools are off
 (claude `--tools ""`, codex `--sandbox read-only` with its tool features
@@ -45,6 +45,12 @@ one; no rung reaches it, since every call counts against the subscription. Not
 installed or not logged in fails resolution; a run that fails throws a
 `CallError` (`key` when logged out, `busy` at a usage limit). `route()` has no
 endpoint for it and returns null.
+
+Codex runs once per call. Claude, where the call has tools, is kept open and sent
+only what is new when the next call goes on from exactly what it holds
+(`src/live.ts`, MOD-66): asked afresh every step, only the system prompt came from
+its cache, since the one mark it puts in a conversation is after a note of its own
+that names a new directory each run.
 
 What a process has resolved is remembered, but only while this file stays as
 it was: edit a key or an endpoint and a long-running process picks it up at its

@@ -1,5 +1,7 @@
 import { test, beforeEach, after } from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -10,22 +12,26 @@ import { Holder, parseCalls, toAsked } from '../src/clis.ts'
 /**
  * Stub `claude` and `codex` commands: each records its argv, stdin, cwd and
  * environment, then prints what the test put in its out file. `auth status`
- * and `login status` exit as the test says.
+ * and `login status` exit as the test says. A `.later` file is what a kept one
+ * prints from its second question on.
  */
 const STUB = `#!/usr/bin/env node
 const fs = require('fs'), path = require('path')
 const dir = process.env.STUB_DIR, name = path.basename(process.argv[1]), args = process.argv.slice(2)
 const status = (name === 'claude' && args[0] === 'auth') || (name === 'codex' && args[0] === 'login')
 if (status) process.exit(fs.existsSync(path.join(dir, name + '.out-of-login')) ? 1 : 0)
-let input = ''
-process.stdin.on('data', (c) => (input += c))
-process.stdin.on('end', () => {
+let asked = 0
+const say = (input) => {
   const at = args.findIndex((a) => a.startsWith('model_instructions_file='))
   const instructions = at >= 0 ? fs.readFileSync(args[at].split('=').slice(1).join('='), 'utf8') : null
-  fs.writeFileSync(path.join(dir, name + '.call.json'), JSON.stringify({ args, input, cwd: process.cwd(), instructions, key: process.env.ANTHROPIC_API_KEY ?? null }))
-  process.stdout.write(fs.readFileSync(path.join(dir, name + '.out'), 'utf8'))
-  process.exit(Number(fs.readFileSync(path.join(dir, name + '.exit'), 'utf8')))
-})
+  fs.writeFileSync(path.join(dir, name + '.call.json'), JSON.stringify({ args, input, cwd: process.cwd(), instructions, key: process.env.ANTHROPIC_API_KEY ?? null, pid: process.pid }))
+  const later = path.join(dir, name + '.later')
+  fs.writeSync(1, fs.readFileSync(asked++ && fs.existsSync(later) ? later : path.join(dir, name + '.out'), 'utf8'))
+  const code = Number(fs.readFileSync(path.join(dir, name + '.exit'), 'utf8'))
+  if (code) process.exit(code)
+}
+if (name === 'claude') require('readline').createInterface({ input: process.stdin }).on('line', say).on('close', () => process.exit(0))
+else say(fs.readFileSync(0, 'utf8'))
 `
 
 const realEnv = { HOME: process.env.HOME, PATH: process.env.PATH, QUIET: process.env.NEOROUTER_QUIET, KEY: process.env.ANTHROPIC_API_KEY }
@@ -274,7 +280,7 @@ test('null, unions and references are read as their schema allows', () => {
 test('a call cut short, or with no tools to call, stays text', () => {
   const cut = '<invoke name="grep">\n<parameter name="pattern">a'
   assert.deepEqual(read(cut), { text: cut, calls: [] })
-  assert.deepEqual(parseCalls(grep('a')), { text: grep('a'), calls: [] })
+  assert.deepEqual(parseCalls(grep('a')), { text: grep('a'), calls: [], dropped: false })
 })
 
 // MOD-65: it never shows, split across pieces or not
@@ -395,4 +401,125 @@ test('a command is reached only by its own name', async () => {
   // SRV-11: no endpoint to pass a request to.
   const { route } = await import('../src/index.ts')
   assert.equal(await route({ provider: 'claude' }), null)
+})
+
+// MOD-66
+const readCall = (path: string) => `<function_calls>\n<invoke name="list_dir">\n<parameter name="path">${path}</parameter>\n</invoke>\n</function_calls>`
+const said = (c: any) => JSON.parse(c.input).message.content.map((p: any) => p.text).join('')
+const askWith = async (messages: any[], system = 'You are navi.') => {
+  const { auto } = await import('../src/index.ts')
+  const { response, text } = await generateText({ model: auto({ provider: 'claude' }), system, messages, tools: { list_dir: listDir } })
+  return { text, messages: [...messages, ...response.messages] as any[], run: await called('claude') }
+}
+const resultFor = (messages: any[], value: string) => {
+  const call = messages.at(-1).content.find((p: any) => p.type === 'tool-call')
+  return { role: 'tool', content: [{ type: 'tool-result', toolCallId: call.toolCallId, toolName: 'list_dir', output: { type: 'text', value } }] }
+}
+
+test('a conversation goes on in the claude it began in, sent only what is new', async () => {
+  await stub('claude', claudeText(readCall('a')))
+  const one = await askWith([{ role: 'user', content: 'list a' }])
+  await stub('claude', claudeText('One file.'))
+  const two = await askWith([...one.messages, resultFor(one.messages, 'x.txt')])
+  assert.equal(two.text, 'One file.')
+  assert.equal(two.run.pid, one.run.pid)
+  assert.match(said(two.run), /^\s*<tool_result id="call_\w+" name="list_dir">\nx\.txt\n<\/tool_result>\s*$/)
+  const three = await askWith([...two.messages, { role: 'user', content: 'and b?' }])
+  assert.equal(three.run.pid, one.run.pid)
+  assert.equal(said(three.run), 'and b?')
+})
+
+test('a conversation that is not exactly the one kept starts a claude of its own', async () => {
+  const begin = async () => {
+    await stub('claude', claudeText(readCall('a')))
+    const one = await askWith([{ role: 'user', content: 'list a' }])
+    await stub('claude', claudeText('ok'))
+    return { pid: one.run.pid, next: [...one.messages, resultFor(one.messages, 'x.txt')] }
+  }
+  const fresh = async (next: any[], pid: number, system?: string) => {
+    const { run } = await askWith(next, system)
+    assert.notEqual(run.pid, pid)
+    assert.match(said(run), /^The conversation so far/)
+  }
+  let b = await begin()
+  await fresh([{ role: 'user', content: 'list c' }, ...b.next.slice(1)], b.pid)
+  b = await begin()
+  await fresh(b.next, b.pid, 'You are someone else.')
+  b = await begin()
+  await fresh([b.next[0], { role: 'assistant', content: 'No.' }, { role: 'user', content: 'why?' }], b.pid)
+})
+
+test('a claude that said more than was passed on, or has died, is not gone on with', async () => {
+  await stub('claude', claudeText(`${readCall('a')}\n<tool_result>made up</tool_result>`))
+  const one = await askWith([{ role: 'user', content: 'list a' }])
+  await stub('claude', claudeText(readCall('b')))
+  const two = await askWith([...one.messages, resultFor(one.messages, 'x.txt')])
+  assert.notEqual(two.run.pid, one.run.pid)
+  process.kill(two.run.pid, 'SIGKILL')
+  await stub('claude', claudeText('done'))
+  const three = await askWith([...two.messages, resultFor(two.messages, 'y.txt')])
+  assert.equal(three.text, 'done')
+  assert.notEqual(three.run.pid, two.run.pid)
+})
+
+test('a kept claude that cannot take more is left for a new one, unless that would fail too', async () => {
+  const begin = async () => {
+    await stub('claude', claudeText(readCall('a')))
+    const one = await askWith([{ role: 'user', content: 'list a' }])
+    return { pid: one.run.pid, next: [...one.messages, resultFor(one.messages, 'x.txt')] }
+  }
+  // Only a claude that holds the conversation already fails.
+  const failing = async (words: string) => writeFile(join(dir, 'claude.later'), JSON.stringify({ type: 'result', is_error: true, result: words }) + '\n')
+  let b = await begin()
+  await stub('claude', claudeText('done'))
+  await failing('Prompt is too long')
+  const two = await askWith(b.next)
+  assert.equal(two.text, 'done')
+  assert.notEqual(two.run.pid, b.pid)
+  b = await begin()
+  await failing('usage limit reached')
+  await assert.rejects(askWith(b.next), /usage limit/)
+  assert.equal((await called('claude')).pid, b.pid)
+})
+
+test('several new messages are told apart, and one with nothing claude can take starts afresh', async () => {
+  await stub('claude', claudeText('Hello.'))
+  const one = await askWith([{ role: 'user', content: 'hi' }])
+  const two = await askWith([...one.messages, { role: 'user', content: 'look at src/a' }, { role: 'user', content: 'then run the tests' }])
+  assert.equal(two.run.pid, one.run.pid)
+  assert.match(said(two.run), /<user>\nlook at src\/a\n<\/user>\n\n<user>\nthen run the tests\n<\/user>/)
+  const pdf = { type: 'file', data: new Uint8Array([1]), mediaType: 'application/pdf' }
+  const three = await askWith([...two.messages, { role: 'user', content: [pdf] }])
+  assert.notEqual(three.run.pid, one.run.pid)
+  assert.match(said(three.run), /^The conversation so far/)
+})
+
+test('a call left out between two others counts as dropped', () => {
+  const call = (path: string) => `<invoke name="grep"><parameter name="path">${path}</parameter></invoke>`
+  const read = (answer: string) => {
+    const { calls, dropped } = parseCalls(answer, [{ type: 'function', name: 'grep', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } }])
+    return [calls.length, dropped]
+  }
+  assert.deepEqual(read(`<function_calls>${call('a')}\n${call('b')}</function_calls>`), [2, false])
+  assert.deepEqual(read(`${call('a')}${call('a')}${call('b')}`), [2, true])
+  assert.deepEqual(read(`${call('a')}<tool_result>made up</tool_result>${call('b')}`), [2, true])
+})
+
+test('a kept claude does not keep the program that asked it running, and ends with it', async () => {
+  await stub('claude', claudeText('Hello.'))
+  const script = join(dir, 'ask.mts')
+  await writeFile(
+    script,
+    `import { generateText, jsonSchema, tool } from ${JSON.stringify(import.meta.resolve('ai'))}
+import { auto } from ${JSON.stringify(import.meta.resolve('../src/index.ts'))}
+await generateText({ model: auto({ provider: 'claude' }), prompt: 'hi', tools: { t: tool({ inputSchema: jsonSchema({ type: 'object' }) }) } })`,
+  )
+  const child = spawn(process.execPath, ['--import', import.meta.resolve('tsx'), script], { stdio: 'inherit' })
+  const ended = await Promise.race([new Promise((r) => child.on('exit', r)), new Promise((r) => setTimeout(r, 15_000, 'still running').unref())])
+  child.kill()
+  assert.equal(ended, 0)
+  const { pid, cwd } = await called('claude')
+  await new Promise((r) => setTimeout(r, 200))
+  assert.throws(() => process.kill(pid, 0))
+  assert.ok(!existsSync(cwd))
 })

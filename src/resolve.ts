@@ -1,3 +1,4 @@
+import { closeAll } from './live.ts'
 import { createHash } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
@@ -374,5 +375,6 @@ export async function diagnoseBackend(
  * server started).
  */
 export function reset(): void {
+  closeAll()
   pending.clear()
 }
