@@ -255,15 +255,16 @@ export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' |
     userContent(rest[0])
     return { system: system.join('\n\n'), parts, warnings }
   }
+  const tagged = !from || rest.length > from + 1
   if (!from) text('The conversation so far, oldest first. Your own earlier replies are in <assistant>. Write the assistant\'s next reply.\n')
   // Results come as they finish, and Claude's calls carry no id to tell them by.
   const before = rest[from - 1]
   let order = before?.role === 'assistant' ? before.content.flatMap((p) => (p.type === 'tool-call' ? [p.toolCallId] : [])) : []
   for (const m of rest.slice(from)) {
     if (m.role === 'user') {
-      if (!from) text('\n<user>\n')
+      if (tagged) text('\n<user>\n')
       userContent(m)
-      if (!from) text('\n</user>\n')
+      if (tagged) text('\n</user>\n')
     } else if (m.role === 'assistant') {
       text('\n<assistant>\n')
       for (const p of m.content) if (p.type === 'text') text(p.text)
@@ -357,11 +358,14 @@ function callFrom(raw: string): Call | null {
  * An answer's text and the tool calls written into it, in either form
  * (MOD-65); a block that is not a call stays text. Words after the first call
  * are dropped, and so are calls after the block's end: they were written
- * without the results, or with made-up ones. `dropped` says there were any.
+ * without the results, or with made-up ones. `dropped` says there were any,
+ * a call left out between two others included.
  */
 export function parseCalls(answer: string, tools?: Tools): { text: string; calls: Call[]; dropped: boolean } {
   const calls: Call[] = []
   let end = 0
+  let dropped = false
+  const between = (to?: number) => !/^(\s|<\/?function_calls>|<\/?tool_call>)*$/.test(answer.slice(end, to))
   const seen = new Set<string>()
   let text = answer
   CALL.lastIndex = 0
@@ -384,6 +388,7 @@ export function parseCalls(answer: string, tools?: Tools): { text: string; calls
     // Claude goes on writing the same call, or writes it again in the other form.
     const key = `${call.toolName} ${call.input}`
     if (!seen.has(key) || (name === undefined && !seen.has(`<invoke> ${key}`))) {
+      if (calls.length) dropped ||= between(m.index)
       calls.push(call)
       end = CALL.lastIndex
     }
@@ -392,7 +397,7 @@ export function parseCalls(answer: string, tools?: Tools): { text: string; calls
     const rest = answer.slice(CALL.lastIndex).trimStart()
     if (rest.startsWith(ENDED) && !/^\s*<(function_calls>|invoke name=")/.test(rest.slice(ENDED.length))) break
   }
-  const dropped = calls.length > 0 && !/^(\s|<\/function_calls>|<\/tool_call>)*$/.test(answer.slice(end))
+  if (calls.length) dropped ||= between()
   return { text, calls, dropped }
 }
 
@@ -645,14 +650,18 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
 
   async function* parts(): AsyncGenerator<LanguageModelV2StreamPart> {
     const open = keeps ? take(key, messages) : null
-    if (open) {
+    const more = open && toAsked(o, cli.id, open.from)
+    if (open && !more?.parts.length) close(open.run)
+    else if (open && more) {
       const state = { answered: false, yielded: false }
       try {
-        yield* step(open.run, toAsked(o, cli.id, open.from), state)
+        yield* step(open.run, more, state)
         return
       } catch (e) {
-        // It died while it was kept: asked afresh, as if it had not been.
-        if (state.answered || state.yielded || o.abortSignal?.aborted) throw e
+        // It died while it was kept, or its own thinking filled its window: asked
+        // afresh, as if it had not been, unless that would only fail again.
+        const hopeless = e instanceof CallError && ['key', 'busy', 'credit'].includes(e.trouble)
+        if (hopeless || state.yielded || o.abortSignal?.aborted) throw e
       }
     }
     yield* step(await start(cli, o, whole, r.modelId, think), whole)

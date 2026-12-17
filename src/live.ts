@@ -54,7 +54,11 @@ function hold(run: Run, on: boolean) {
 
 export function close(run: Run) {
   if (run.child.exitCode === null) run.child.kill('SIGTERM')
-  rmSync(run.dir, { recursive: true, force: true })
+  try {
+    rmSync(run.dir, { recursive: true, force: true })
+  } catch {
+    // It may still be writing there as it ends; an empty folder left behind is no reason to fail an answer.
+  }
 }
 
 function drop(k: Kept) {
