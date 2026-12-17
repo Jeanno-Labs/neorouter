@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { accessSync, constants } from 'node:fs'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import type {
@@ -12,12 +12,13 @@ import type {
   LanguageModelV2StreamPart,
   LanguageModelV2Usage,
 } from '@ai-sdk/provider'
+import { close, keep, take, type Run } from './live.ts'
 import { CallError, troubleOf, type Trouble } from './provider.ts'
 import type { Failed, Resolved } from './resolve.ts'
 
 /**
  * The `claude` (Claude Code) and `codex` (Codex CLI) commands as backends
- * (navi MOD-60): a call runs the command once, on the user's own login, so
+ * (navi MOD-60): a call runs the command on the user's own login, so
  * a subscription answers where there is no key and no local model.
  *
  * navi is the agent: the command must never run a tool of its own. Its tools
@@ -86,6 +87,8 @@ export function which(command: string, env: Record<string, string | undefined> =
 function envFor(cli: Cli, env: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [k, v] of Object.entries(env)) if (v !== undefined && !cli.unset.includes(k)) out[k] = v
+  // Its caller summarises the conversation, not the command.
+  if (cli.id === 'claude') out.DISABLE_AUTO_COMPACT = '1'
   return out
 }
 
@@ -219,9 +222,10 @@ export function toolPrompt(o: Pick<LanguageModelV2CallOptions, 'tools' | 'toolCh
 /**
  * The whole conversation as one system prompt and one message (MOD-62): a
  * command takes a single prompt, so earlier turns are written out in tags,
- * tool calls and results included. Thinking is not sent back (MOD-52).
+ * tool calls and results included. Thinking is not sent back (MOD-52). With
+ * `from`, only the messages from there on, for a run that holds the rest (MOD-66).
  */
-export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' | 'toolChoice' | 'responseFormat'>, cli: Cli['id']): Asked {
+export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' | 'toolChoice' | 'responseFormat'>, cli: Cli['id'], from = 0): Asked {
   const warnings: LanguageModelV2CallWarning[] = []
   const system = o.prompt.filter((m) => m.role === 'system').map((m) => m.content as string)
   const tools = toolPrompt(o, cli)
@@ -251,14 +255,15 @@ export function toAsked(o: Pick<LanguageModelV2CallOptions, 'prompt' | 'tools' |
     userContent(rest[0])
     return { system: system.join('\n\n'), parts, warnings }
   }
-  text('The conversation so far, oldest first. Your own earlier replies are in <assistant>. Write the assistant\'s next reply.\n')
+  if (!from) text('The conversation so far, oldest first. Your own earlier replies are in <assistant>. Write the assistant\'s next reply.\n')
   // Results come as they finish, and Claude's calls carry no id to tell them by.
-  let order: string[] = []
-  for (const m of rest) {
+  const before = rest[from - 1]
+  let order = before?.role === 'assistant' ? before.content.flatMap((p) => (p.type === 'tool-call' ? [p.toolCallId] : [])) : []
+  for (const m of rest.slice(from)) {
     if (m.role === 'user') {
-      text('\n<user>\n')
+      if (!from) text('\n<user>\n')
       userContent(m)
-      text('\n</user>\n')
+      if (!from) text('\n</user>\n')
     } else if (m.role === 'assistant') {
       text('\n<assistant>\n')
       for (const p of m.content) if (p.type === 'text') text(p.text)
@@ -352,10 +357,11 @@ function callFrom(raw: string): Call | null {
  * An answer's text and the tool calls written into it, in either form
  * (MOD-65); a block that is not a call stays text. Words after the first call
  * are dropped, and so are calls after the block's end: they were written
- * without the results, or with made-up ones.
+ * without the results, or with made-up ones. `dropped` says there were any.
  */
-export function parseCalls(answer: string, tools?: Tools): { text: string; calls: Call[] } {
+export function parseCalls(answer: string, tools?: Tools): { text: string; calls: Call[]; dropped: boolean } {
   const calls: Call[] = []
+  let end = 0
   const seen = new Set<string>()
   let text = answer
   CALL.lastIndex = 0
@@ -377,13 +383,17 @@ export function parseCalls(answer: string, tools?: Tools): { text: string; calls
     if (!calls.length) text = answer.slice(0, m.index).replace(/<(function_calls|tool_call)>\s*$/, '').trimEnd()
     // Claude goes on writing the same call, or writes it again in the other form.
     const key = `${call.toolName} ${call.input}`
-    if (!seen.has(key) || (name === undefined && !seen.has(`<invoke> ${key}`))) calls.push(call)
+    if (!seen.has(key) || (name === undefined && !seen.has(`<invoke> ${key}`))) {
+      calls.push(call)
+      end = CALL.lastIndex
+    }
     seen.add(key)
     if (name !== undefined) seen.add(`<invoke> ${key}`)
     const rest = answer.slice(CALL.lastIndex).trimStart()
     if (rest.startsWith(ENDED) && !/^\s*<(function_calls>|invoke name=")/.test(rest.slice(ENDED.length))) break
   }
-  return { text, calls }
+  const dropped = calls.length > 0 && !/^(\s|<\/function_calls>|<\/tool_call>)*$/.test(answer.slice(end))
+  return { text, calls, dropped }
 }
 
 /** Whether what is at `at` is in a code block or span: an example, not a call. */
@@ -453,7 +463,7 @@ export class Holder {
   }
 
   /** What is left to say, and the calls. */
-  end(): { text: string; calls: Call[] } {
+  end(): ReturnType<typeof parseCalls> {
     return parseCalls(this.all.slice(this.sent), this.tools)
   }
 
@@ -556,10 +566,6 @@ export function cliTrouble(cli: Cli, words: string, { status, code }: { status?:
   return as(troubleOf(st ?? 500, words))
 }
 
-interface Run {
-  parts: AsyncGenerator<LanguageModelV2StreamPart>
-}
-
 /** Lines of a child's stdout, as they come. */
 async function* lines(stream: NodeJS.ReadableStream): AsyncGenerator<string> {
   let buffer = ''
@@ -599,41 +605,72 @@ function codexUsage(u: any): LanguageModelV2Usage {
   }
 }
 
-/** One run of the command, as stream parts after stream-start; throws a CallError on failure. */
-export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved, 'modelId'>, think: boolean | undefined, metadata: unknown): Run {
+/** Past this share of the window a run is not kept (MOD-66): it also holds its thinking, which its caller does not count. */
+const FULL = 0.75
+
+async function start(cli: Cli, o: LanguageModelV2CallOptions, asked: Asked, modelId: string, think: boolean | undefined): Promise<Run> {
+  const path = which(cli.id)
+  if (!path) throw new CallError(`neorouter: no ${cli.id} on PATH`, 'key', `${cli.name} is not installed`)
+  // An empty directory to run in: nothing of the user's for it to read.
+  const dir = await mkdtemp(join(tmpdir(), `neorouter-${cli.id}-`))
+  const images: string[] = []
+  if (cli.id === 'codex')
+    for (const [i, p] of asked.parts.entries())
+      if (p.type === 'image') {
+        const file = join(dir, `image-${i}.${p.mediaType.split('/')[1] ?? 'png'}`)
+        await writeFile(file, Buffer.from(p.data, 'base64'))
+        images.push(file)
+      }
+  const instructions = join(dir, 'instructions.md')
+  if (cli.id === 'codex') await writeFile(instructions, asked.system || 'You are a helpful assistant.')
+  const args = cliArgs(cli, { model: modelId, system: asked.system, think, dir, images, instructions })
+  if (process.env.NEOROUTER_DEBUG) console.error(cli.id, JSON.stringify(args.filter((a) => a !== asked.system)))
+  const child = spawn(path, args, { cwd: dir, env: envFor(cli, process.env), stdio: ['pipe', 'pipe', 'pipe'] })
+  let stderr = ''
+  child.stderr!.on('data', (c) => (stderr = (stderr + c.toString()).slice(-4000)))
+  let spawnError: Error | undefined
+  child.on('error', (e) => (spawnError = e))
+  const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)))
+  child.stdin!.on('error', () => {})
+  return { child, dir, lines: lines(child.stdout!), exited, stderr: () => stderr, spawnError: () => spawnError }
+}
+
+/** One step of the command, as stream parts after stream-start; throws a CallError on failure. */
+export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved, 'modelId'>, think: boolean | undefined, metadata: unknown): { parts: AsyncGenerator<LanguageModelV2StreamPart> } {
+  const messages = o.prompt.filter((m) => m.role !== 'system')
+  const whole = toAsked(o, cli.id)
+  // Only a conversation with tools goes on; a lone question ends with its answer.
+  const keeps = cli.id === 'claude' && !!o.tools?.length
+  const key = JSON.stringify([r.modelId, think, whole.system])
+
   async function* parts(): AsyncGenerator<LanguageModelV2StreamPart> {
-    const path = which(cli.id)
-    if (!path) throw new CallError(`neorouter: no ${cli.id} on PATH`, 'key', `${cli.name} is not installed`)
-    const asked = toAsked(o, cli.id)
-    // An empty directory to run in: nothing of the user's for it to read.
-    const dir = await mkdtemp(join(tmpdir(), `neorouter-${cli.id}-`))
-    const images: string[] = []
-    if (cli.id === 'codex')
-      for (const [i, p] of asked.parts.entries())
-        if (p.type === 'image') {
-          const file = join(dir, `image-${i}.${p.mediaType.split('/')[1] ?? 'png'}`)
-          await writeFile(file, Buffer.from(p.data, 'base64'))
-          images.push(file)
-        }
-    const instructions = join(dir, 'instructions.md')
-    if (cli.id === 'codex') await writeFile(instructions, asked.system || 'You are a helpful assistant.')
-    const args = cliArgs(cli, { model: r.modelId, system: asked.system, think, dir, images, instructions })
-    if (process.env.NEOROUTER_DEBUG) console.error(cli.id, JSON.stringify(args.filter((a) => a !== asked.system)))
-    const child = spawn(path, args, { cwd: dir, env: envFor(cli, process.env), stdio: ['pipe', 'pipe', 'pipe'] })
-    let stderr = ''
-    child.stderr!.on('data', (c) => (stderr = (stderr + c.toString()).slice(-4000)))
-    let spawnError: Error | undefined
-    child.on('error', (e) => (spawnError = e))
-    const exited = new Promise<number | null>((resolve) => child.on('close', (code) => resolve(code)))
+    const open = keeps ? take(key, messages) : null
+    if (open) {
+      const state = { answered: false, yielded: false }
+      try {
+        yield* step(open.run, toAsked(o, cli.id, open.from), state)
+        return
+      } catch (e) {
+        // It died while it was kept: asked afresh, as if it had not been.
+        if (state.answered || state.yielded || o.abortSignal?.aborted) throw e
+      }
+    }
+    yield* step(await start(cli, o, whole, r.modelId, think), whole)
+  }
+
+  async function* step(run: Run, asked: Asked, state = { answered: false, yielded: false }): AsyncGenerator<LanguageModelV2StreamPart> {
+    const { child } = run
+    let keeping = false
     const stop = () => child.kill('SIGTERM')
+    if (o.abortSignal?.aborted) stop()
     o.abortSignal?.addEventListener('abort', stop, { once: true })
-    child.stdin!.on('error', () => {})
     if (cli.id === 'claude') {
       const content = asked.parts.map((p) =>
         p.type === 'text' ? p : { type: 'image', source: { type: 'base64', media_type: p.mediaType, data: p.data } },
       )
-      child.stdin!.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n')
-    } else child.stdin!.end(asked.parts.map((p) => (p.type === 'text' ? p.text : '')).join(''))
+      child.stdin!.write(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n')
+    } else child.stdin!.write(asked.parts.map((p) => (p.type === 'text' ? p.text : '')).join(''))
+    if (!keeps) child.stdin!.end()
 
     const hold = new Holder(o.toolChoice?.type === 'none' ? undefined : o.tools)
     const text = 'txt-0'
@@ -645,6 +682,7 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
     let finish: LanguageModelV2FinishReason = 'stop'
     let failure: CallError | undefined
     let lastError = ''
+    let spoken = ''
     const say = function* (delta: string): Generator<LanguageModelV2StreamPart> {
       const out = hold.push(delta)
       if (!out) return
@@ -652,18 +690,23 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
         yield { type: 'reasoning-end', id: reasoningId }
         thinking = false
       }
+      state.yielded = true
       if (!texting) yield { type: 'text-start', id: text }
       texting = true
+      spoken += out
       yield { type: 'text-delta', id: text, delta: out }
     }
     const thought = function* (delta: string): Generator<LanguageModelV2StreamPart> {
       if (!delta) return
+      state.yielded = true
       if (!thinking) yield { type: 'reasoning-start', id: reasoningId }
       thinking = true
       yield { type: 'reasoning-delta', id: reasoningId, delta }
     }
     try {
-      for await (const line of lines(child.stdout!)) {
+      // By hand: leaving a for-await would close the output of a run that is kept.
+      for (let l = await run.lines.next(); !l.done; l = await run.lines.next()) {
+        const line = l.value
         let e: any
         try {
           e = JSON.parse(line)
@@ -692,6 +735,8 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
             if (e.is_error)
               failure ??= cliTrouble(cli, String(e.result ?? e.subtype ?? ''), { status: e.api_error_status ?? undefined })
             if (e.stop_reason === 'max_tokens') finish = 'length'
+            state.answered = true
+            if (keeps) break
           }
         } else {
           if (e.type === 'item.completed' && e.item?.type === 'agent_message') {
@@ -703,12 +748,13 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
           else if (e.type === 'error') lastError = String(e.message ?? '')
         }
       }
-      const code = await exited
+      const code = keeps && state.answered ? 0 : await run.exited
+      const spawnError = run.spawnError()
       if (spawnError) throw new CallError(`neorouter: ${cli.id}: ${spawnError.message}`, 'key', `${cli.name} could not be started`)
       if (o.abortSignal?.aborted) throw o.abortSignal.reason
       if (failure) throw failure
-      if (code !== 0) throw cliTrouble(cli, lastError || stderr.trim().split('\n').at(-1) || `${cli.id} exited ${code}`)
-      const { text: tail, calls } = hold.end()
+      if (code !== 0 || (keeps && !state.answered)) throw cliTrouble(cli, lastError || run.stderr().trim().split('\n').at(-1) || `${cli.id} exited ${code}`)
+      const { text: tail, calls, dropped } = hold.end()
       if (tail) {
         if (thinking) {
           yield { type: 'reasoning-end', id: reasoningId }
@@ -721,12 +767,16 @@ export function runCli(cli: Cli, o: LanguageModelV2CallOptions, r: Pick<Resolved
       if (thinking) yield { type: 'reasoning-end', id: reasoningId }
       if (texting) yield { type: 'text-end', id: text }
       for (const c of calls) yield { type: 'tool-call', ...c }
+      // Not one whose words were not all passed on: it would go on from what its caller never saw.
+      if (keeps && !dropped && finish === 'stop' && (usage.totalTokens ?? 0) < FULL * cli.contextWindow) {
+        keeping = true
+        keep(run, key, messages, { text: spoken + tail, calls: calls.map((c) => c.toolCallId) })
+      }
       if (calls.length) finish = 'tool-calls'
       yield { type: 'finish', finishReason: finish, usage, providerMetadata: metadata as any }
     } finally {
       o.abortSignal?.removeEventListener('abort', stop)
-      if (child.exitCode === null) child.kill('SIGTERM')
-      await rm(dir, { recursive: true, force: true }).catch(() => {})
+      if (!keeping) close(run)
     }
   }
   return { parts: parts() }
